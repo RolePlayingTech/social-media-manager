@@ -1,21 +1,74 @@
 """
 Social Media Manager - Database Layer
-SQLite database with schema for accounts, videos, schedules, and publish logs.
+SQLite database with schema for accounts, videos, schedules, films, comments, and publish logs.
 """
 
-import sqlite3
-import os
 import json
-from datetime import datetime
+import os
+import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "db.sqlite3")
+DB_PATH = os.environ.get(
+    "SMM_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "db.sqlite3"),
+)
+
+VALID_FILM_PLATFORMS = ("fb", "yt")
+
+
+def _default_timezone() -> str:
+    return os.environ.get("SMM_TIMEZONE", "Europe/Warsaw")
+
+
+def _validate_film_platform(platform: str) -> str:
+    if platform not in VALID_FILM_PLATFORMS:
+        raise ValueError(f"Invalid film platform: {platform!r}")
+    return platform
+
+
+def _parse_json_list(raw, default=None) -> list:
+    if default is None:
+        default = []
+    if raw is None:
+        return list(default)
+    if isinstance(raw, list):
+        return list(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return list(default)
+
+
+def _normalize_yt_tags(val) -> str:
+    """Serialize yt_tags consistently as a JSON array string (never double-encode)."""
+    if val is None:
+        return "[]"
+    if isinstance(val, list):
+        return json.dumps(val)
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return "[]"
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return json.dumps(parsed)
+        except json.JSONDecodeError:
+            pass
+        return json.dumps([t.strip() for t in stripped.split(",") if t.strip()])
+    return "[]"
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -35,6 +88,7 @@ def get_db():
 
 def init_db():
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS accounts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -78,6 +132,51 @@ def init_db():
                 publish_times TEXT NOT NULL DEFAULT '[]',
                 max_per_day INTEGER DEFAULT 2,
                 enabled BOOLEAN DEFAULT 1,
+                story_enabled INTEGER DEFAULT 0,
+                story_times TEXT DEFAULT '["09:00"]',
+                story_source TEXT DEFAULT 'archive',
+                story_queue_skip INTEGER DEFAULT 5,
+                created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
+
+            -- Films (long horizontal videos, independent of accounts)
+            CREATE TABLE IF NOT EXISTS films (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                -- File assets
+                video_filename TEXT NOT NULL,
+                original_filename TEXT,
+                thumbnail_filename TEXT,
+                subtitle_filename TEXT,
+                file_size INTEGER,
+                duration REAL,
+                -- Metadata
+                title TEXT NOT NULL DEFAULT '',
+                fb_description TEXT DEFAULT '',
+                yt_description TEXT DEFAULT '',
+                yt_tags TEXT DEFAULT '[]',
+                yt_category TEXT DEFAULT '22',
+                yt_privacy TEXT DEFAULT 'public',
+                -- Facebook targeting
+                fb_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                fb_publish_date TEXT,
+                fb_status TEXT DEFAULT 'draft' CHECK(fb_status IN ('draft','scheduled','publishing','published','failed')),
+                fb_video_id TEXT,
+                fb_permalink TEXT,
+                fb_error TEXT,
+                fb_published_at TEXT,
+                -- YouTube targeting
+                yt_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                yt_publish_date TEXT,
+                yt_status TEXT DEFAULT 'draft' CHECK(yt_status IN ('draft','scheduled','publishing','published','failed')),
+                yt_video_id TEXT,
+                yt_url TEXT,
+                yt_error TEXT,
+                yt_published_at TEXT,
+                -- Reel comment auto-link
+                topic_prefixes TEXT DEFAULT '',
+                fb_comment_template TEXT DEFAULT '',
+                -- Metadata
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -125,6 +224,10 @@ def init_db():
                 fb_comment_posted INTEGER DEFAULT 0,
                 fb_comment_id TEXT,
                 fb_comment_error TEXT,
+                yt_comment_text TEXT,
+                yt_comment_posted INTEGER DEFAULT 0,
+                yt_comment_id TEXT,
+                yt_comment_error TEXT,
                 -- Metadata
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
@@ -144,6 +247,7 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_videos_account_status ON videos(account_id, status);
             CREATE INDEX IF NOT EXISTS idx_videos_queue ON videos(account_id, status, queue_position);
             CREATE INDEX IF NOT EXISTS idx_publish_log_video ON publish_log(video_id);
+            CREATE INDEX IF NOT EXISTS idx_publish_log_account_created ON publish_log(account_id, platform, created_at);
             CREATE INDEX IF NOT EXISTS idx_schedules_account ON schedules(account_id);
 
             -- AI settings (global, one row per provider)
@@ -201,48 +305,6 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_comments_account ON comments(account_id, platform);
             CREATE INDEX IF NOT EXISTS idx_comments_reply_status ON comments(account_id, reply_status);
             CREATE INDEX IF NOT EXISTS idx_comments_video ON comments(account_id, platform_video_id);
-
-            -- Films (long horizontal videos, independent of accounts)
-            CREATE TABLE IF NOT EXISTS films (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                -- File assets
-                video_filename TEXT NOT NULL,
-                original_filename TEXT,
-                thumbnail_filename TEXT,
-                subtitle_filename TEXT,
-                file_size INTEGER,
-                duration REAL,
-                -- Metadata
-                title TEXT NOT NULL DEFAULT '',
-                fb_description TEXT DEFAULT '',
-                yt_description TEXT DEFAULT '',
-                yt_tags TEXT DEFAULT '[]',
-                yt_category TEXT DEFAULT '22',
-                yt_privacy TEXT DEFAULT 'public',
-                -- Facebook targeting
-                fb_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
-                fb_publish_date TEXT,
-                fb_status TEXT DEFAULT 'draft' CHECK(fb_status IN ('draft','scheduled','publishing','published','failed')),
-                fb_video_id TEXT,
-                fb_permalink TEXT,
-                fb_error TEXT,
-                fb_published_at TEXT,
-                -- YouTube targeting
-                yt_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
-                yt_publish_date TEXT,
-                yt_status TEXT DEFAULT 'draft' CHECK(yt_status IN ('draft','scheduled','publishing','published','failed')),
-                yt_video_id TEXT,
-                yt_url TEXT,
-                yt_error TEXT,
-                yt_published_at TEXT,
-                -- Reel comment auto-link
-                topic_prefixes TEXT DEFAULT '',
-                fb_comment_template TEXT DEFAULT '',
-                -- Metadata
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now'))
-            );
-
             CREATE INDEX IF NOT EXISTS idx_films_fb_schedule ON films(fb_status, fb_publish_date);
             CREATE INDEX IF NOT EXISTS idx_films_yt_schedule ON films(yt_status, yt_publish_date);
 
@@ -320,6 +382,30 @@ def init_db():
             pass
 
 
+def recover_stuck_publishing() -> dict:
+    """Reset in-flight records left behind by an unclean process crash/restart."""
+    with get_db() as conn:
+        videos = conn.execute(
+            "UPDATE videos SET status = 'queued', updated_at = datetime('now') WHERE status = 'publishing'"
+        ).rowcount
+        films_fb = conn.execute(
+            "UPDATE films SET fb_status = 'scheduled', updated_at = datetime('now') WHERE fb_status = 'publishing'"
+        ).rowcount
+        films_yt = conn.execute(
+            "UPDATE films SET yt_status = 'scheduled', updated_at = datetime('now') WHERE yt_status = 'publishing'"
+        ).rowcount
+        comments = conn.execute(
+            "UPDATE comments SET reply_status = 'failed', reply_error = 'Interrupted by server restart', "
+            "updated_at = datetime('now') WHERE reply_status = 'sending'"
+        ).rowcount
+    return {
+        "videos": videos,
+        "films_fb": films_fb,
+        "films_yt": films_yt,
+        "comments": comments,
+    }
+
+
 # ── Account Operations ──────────────────────────────────────────────
 
 def create_account(data: dict) -> dict:
@@ -390,27 +476,27 @@ def get_account(account_id: int):
 
 
 def update_account(account_id: int, data: dict):
+    allowed = [
+        "name", "fb_page_id", "fb_page_name", "fb_access_token",
+        "ig_user_id", "ig_username", "ig_profile_pic", "ig_followers",
+        "ig_media_count", "fb_followers", "yt_channel_id", "yt_channel_name",
+        "yt_channel_pic", "yt_subscribers", "yt_video_count", "yt_client_id",
+        "yt_client_secret", "yt_refresh_token", "publish_to_ig", "publish_to_fb",
+        "publish_to_stories", "ig_trial_reels", "active", "sort_order",
+    ]
+    fields = []
+    values = {}
+    for key in allowed:
+        if key in data:
+            fields.append(f"{key} = :{key}")
+            values[key] = data[key]
+    if not fields:
+        return get_account(account_id)
     with get_db() as conn:
-        fields = []
-        values = {}
-        allowed = [
-            "name", "fb_page_id", "fb_page_name", "fb_access_token",
-            "ig_user_id", "ig_username", "ig_profile_pic", "ig_followers",
-            "ig_media_count", "fb_followers", "yt_channel_id", "yt_channel_name",
-            "yt_channel_pic", "yt_subscribers", "yt_video_count", "yt_client_id",
-            "yt_client_secret", "yt_refresh_token", "publish_to_ig", "publish_to_fb",
-            "publish_to_stories", "ig_trial_reels", "active", "sort_order",
-        ]
-        for key in allowed:
-            if key in data:
-                fields.append(f"{key} = :{key}")
-                values[key] = data[key]
-        if not fields:
-            return get_account(account_id)
         fields.append("updated_at = datetime('now')")
         values["id"] = account_id
         conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id = :id", values)
-        return get_account(account_id)
+    return get_account(account_id)
 
 
 def delete_account(account_id: int):
@@ -425,9 +511,8 @@ def get_schedule(account_id: int):
         row = conn.execute("SELECT * FROM schedules WHERE account_id = ?", (account_id,)).fetchone()
         if row:
             result = dict(row)
-            result["publish_times"] = json.loads(result["publish_times"])
-            if isinstance(result.get("story_times"), str):
-                result["story_times"] = json.loads(result["story_times"])
+            result["publish_times"] = _parse_json_list(result.get("publish_times"), [])
+            result["story_times"] = _parse_json_list(result.get("story_times"), ["09:00"])
             return result
         return None
 
@@ -472,7 +557,6 @@ def update_schedule(account_id: int, data: dict):
                 data.get("story_source", "archive"),
                 data.get("story_queue_skip", 5),
             ))
-    # Read after commit so we get the updated data
     return get_schedule(account_id)
 
 
@@ -489,12 +573,14 @@ def add_video(data: dict) -> dict:
                 video_type, duration, file_size, yt_title, yt_description, yt_tags,
                 yt_category, yt_privacy, status, queue_position, subtitle_file,
                 published_at, ig_media_id, ig_permalink, fb_video_id, fb_permalink,
-                yt_video_id, yt_url, target_ig, target_fb, fb_title, is_trial)
+                yt_video_id, yt_url, target_ig, target_fb, fb_title, is_trial,
+                source_film_id, fb_comment_text, yt_comment_text)
             VALUES (:account_id, :filename, :original_filename, :title, :caption,
                 :video_type, :duration, :file_size, :yt_title, :yt_description, :yt_tags,
                 :yt_category, :yt_privacy, :status, :queue_position, :subtitle_file,
                 :published_at, :ig_media_id, :ig_permalink, :fb_video_id, :fb_permalink,
-                :yt_video_id, :yt_url, :target_ig, :target_fb, :fb_title, :is_trial)
+                :yt_video_id, :yt_url, :target_ig, :target_fb, :fb_title, :is_trial,
+                :source_film_id, :fb_comment_text, :yt_comment_text)
         """, {
             "account_id": data["account_id"],
             "filename": data["filename"],
@@ -506,7 +592,7 @@ def add_video(data: dict) -> dict:
             "file_size": data.get("file_size"),
             "yt_title": data.get("yt_title"),
             "yt_description": data.get("yt_description"),
-            "yt_tags": json.dumps(data.get("yt_tags", [])),
+            "yt_tags": _normalize_yt_tags(data.get("yt_tags")),
             "yt_category": data.get("yt_category", "22"),
             "yt_privacy": data.get("yt_privacy", "public"),
             "status": data.get("status", "queued"),
@@ -523,6 +609,9 @@ def add_video(data: dict) -> dict:
             "target_fb": data.get("target_fb", 1),
             "fb_title": data.get("fb_title"),
             "is_trial": data.get("is_trial"),
+            "source_film_id": data.get("source_film_id"),
+            "fb_comment_text": data.get("fb_comment_text"),
+            "yt_comment_text": data.get("yt_comment_text"),
         })
         return dict(conn.execute("SELECT * FROM videos WHERE id = ?", (cur.lastrowid,)).fetchone())
 
@@ -560,33 +649,33 @@ def find_queued_by_original_filename(account_id: int, original_filename: str):
 
 
 def update_video(video_id: int, data: dict):
+    allowed = [
+        "title", "caption", "video_type", "status", "queue_position",
+        "published_at", "ig_media_id", "ig_permalink", "fb_video_id",
+        "fb_permalink", "yt_video_id", "yt_url", "error_message",
+        "yt_title", "yt_description", "yt_tags", "yt_category", "yt_privacy",
+        "thumbnail_time", "subtitle_file", "target_ig", "target_fb", "fb_title",
+        "is_trial",
+        "source_film_id", "fb_comment_text", "fb_comment_posted",
+        "fb_comment_id", "fb_comment_error",
+        "yt_comment_text", "yt_comment_posted", "yt_comment_id", "yt_comment_error",
+    ]
+    fields = []
+    values = {}
+    for key in allowed:
+        if key in data:
+            fields.append(f"{key} = :{key}")
+            val = data[key]
+            if key == "yt_tags":
+                val = _normalize_yt_tags(val)
+            values[key] = val
+    if not fields:
+        return get_video(video_id)
     with get_db() as conn:
-        fields = []
-        values = {}
-        allowed = [
-            "title", "caption", "video_type", "status", "queue_position",
-            "published_at", "ig_media_id", "ig_permalink", "fb_video_id",
-            "fb_permalink", "yt_video_id", "yt_url", "error_message",
-            "yt_title", "yt_description", "yt_tags", "yt_category", "yt_privacy",
-            "thumbnail_time", "subtitle_file", "target_ig", "target_fb", "fb_title",
-            "is_trial",
-            "source_film_id", "fb_comment_text", "fb_comment_posted",
-            "fb_comment_id", "fb_comment_error",
-            "yt_comment_text", "yt_comment_posted", "yt_comment_id", "yt_comment_error",
-        ]
-        for key in allowed:
-            if key in data:
-                fields.append(f"{key} = :{key}")
-                val = data[key]
-                if key == "yt_tags" and isinstance(val, list):
-                    val = json.dumps(val)
-                values[key] = val
-        if not fields:
-            return get_video(video_id)
         fields.append("updated_at = datetime('now')")
         values["id"] = video_id
         conn.execute(f"UPDATE videos SET {', '.join(fields)} WHERE id = :id", values)
-        return get_video(video_id)
+    return get_video(video_id)
 
 
 def delete_video(video_id: int):
@@ -615,16 +704,38 @@ def get_next_queued_video(account_id: int):
         return dict(row) if row else None
 
 
-def count_stories_today(account_id: int, timezone: str = "Europe/Warsaw") -> int:
-    """Count story posts made today (tracked via publish_log platform='ig_story'/'fb_story')."""
-    from datetime import datetime as _dt
-    from zoneinfo import ZoneInfo
-    today_str = _dt.now(ZoneInfo(timezone)).strftime("%Y-%m-%d")
+def claim_video_for_publish(video_id: int):
+    """Atomically claim a specific queued video by setting status to 'publishing'."""
+    with get_db() as conn:
+        row = conn.execute(
+            "UPDATE videos SET status = 'publishing', updated_at = datetime('now') "
+            "WHERE id = ? AND status = 'queued' RETURNING *",
+            (video_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def _utc_day_bounds(timezone: str = None) -> tuple[str, str]:
+    """Return (start_utc, end_utc) strings in SQLite datetime format for 'today' in `timezone`."""
+    tz = ZoneInfo(timezone or _default_timezone())
+    now_local = datetime.now(tz)
+    start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    utc = ZoneInfo("UTC")
+    return (
+        start_local.astimezone(utc).strftime("%Y-%m-%d %H:%M:%S"),
+        end_local.astimezone(utc).strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+
+def count_stories_today(account_id: int, timezone: str = None) -> int:
+    """Count story posts made today in `timezone` (publish_log.created_at is UTC)."""
+    start_utc, end_utc = _utc_day_bounds(timezone)
     with get_db() as conn:
         row = conn.execute(
             "SELECT COUNT(*) FROM publish_log WHERE account_id = ? AND platform IN ('ig_story', 'fb_story')"
-            " AND status = 'success' AND date(created_at) = ?",
-            (account_id, today_str)
+            " AND status = 'success' AND created_at >= ? AND created_at < ?",
+            (account_id, start_utc, end_utc)
         ).fetchone()
     return row[0]
 
@@ -646,20 +757,42 @@ def get_story_candidates_queue(account_id: int, skip: int) -> list[dict]:
             " ORDER BY queue_position ASC",
             (account_id,)
         ).fetchall()
-    return [dict(r) for r in rows[skip:]]
+    return [dict(r) for r in rows[max(0, skip):]]
 
 
-def count_published_today(account_id: int, timezone: str = "Europe/Warsaw") -> int:
+def _count_published_today_conn(conn, account_id: int, timezone: str = None) -> int:
+    tz = ZoneInfo(timezone or _default_timezone())
+    today_date = datetime.now(tz).date()
+    today_str = today_date.strftime("%Y-%m-%d")
+    # Fetch recent published_at values (today or adjacent day in case of timezone offsets)
+    yesterday_str = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
+    rows = conn.execute(
+        "SELECT published_at FROM videos WHERE account_id = ? AND status = 'published' "
+        "AND published_at IS NOT NULL AND published_at >= ?",
+        (account_id, yesterday_str),
+    ).fetchall()
+    count = 0
+    for r in rows:
+        raw = r[0]
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                if dt.astimezone(tz).date() == today_date:
+                    count += 1
+            elif dt.date() == today_date:
+                count += 1
+        except ValueError:
+            if str(raw).startswith(today_str):
+                count += 1
+    return count
+
+
+def count_published_today(account_id: int, timezone: str = None) -> int:
     """Count videos published today in the configured timezone."""
-    from datetime import datetime as _dt
-    from zoneinfo import ZoneInfo
-    today_str = _dt.now(ZoneInfo(timezone)).strftime("%Y-%m-%d")
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM videos WHERE account_id = ? AND status = 'published' AND date(published_at) = ?",
-            (account_id, today_str)
-        ).fetchone()
-        return row[0]
+        return _count_published_today_conn(conn, account_id, timezone)
 
 
 # ── Publish Log ──────────────────────────────────────────────────────
@@ -683,10 +816,10 @@ def get_publish_logs(account_id: int = None, video_id: int = None, limit: int = 
     with get_db() as conn:
         query = "SELECT * FROM publish_log WHERE 1=1"
         params = []
-        if account_id:
+        if account_id is not None:
             query += " AND account_id = ?"
             params.append(account_id)
-        if video_id:
+        if video_id is not None:
             query += " AND video_id = ?"
             params.append(video_id)
         query += " ORDER BY created_at DESC LIMIT ?"
@@ -696,7 +829,7 @@ def get_publish_logs(account_id: int = None, video_id: int = None, limit: int = 
 
 # ── Stats ────────────────────────────────────────────────────────────
 
-def get_account_stats(account_id: int):
+def get_account_stats(account_id: int, timezone: str = None):
     with get_db() as conn:
         queued = conn.execute(
             "SELECT COUNT(*) FROM videos WHERE account_id = ? AND status = 'queued'", (account_id,)
@@ -707,7 +840,7 @@ def get_account_stats(account_id: int):
         failed = conn.execute(
             "SELECT COUNT(*) FROM videos WHERE account_id = ? AND status = 'failed'", (account_id,)
         ).fetchone()[0]
-        today = count_published_today(account_id)
+        today = _count_published_today_conn(conn, account_id, timezone)
         last_published = conn.execute(
             "SELECT published_at FROM videos WHERE account_id = ? AND status = 'published' ORDER BY published_at DESC LIMIT 1",
             (account_id,)
@@ -735,14 +868,25 @@ def get_global_stats():
 
 # ── Comments ───────────────────────────────────────────────────────
 
-def upsert_comment(data: dict) -> dict:
+def upsert_comment_ex(data: dict) -> tuple[dict, bool]:
+    """Insert a comment or update dynamic fields (likes, owner reply flag) if it already exists.
+    Returns (comment_dict, created)."""
     with get_db() as conn:
         existing = conn.execute(
             "SELECT * FROM comments WHERE account_id = ? AND platform_comment_id = ?",
             (data["account_id"], data["platform_comment_id"])
         ).fetchone()
         if existing:
-            return dict(existing)
+            new_likes = data.get("like_count", existing["like_count"])
+            new_owner_reply = 1 if (existing["has_owner_reply"] or data.get("has_owner_reply")) else 0
+            if new_likes != existing["like_count"] or new_owner_reply != existing["has_owner_reply"]:
+                conn.execute(
+                    "UPDATE comments SET like_count = ?, has_owner_reply = ?, updated_at = datetime('now') WHERE id = ?",
+                    (new_likes, new_owner_reply, existing["id"])
+                )
+                existing = conn.execute("SELECT * FROM comments WHERE id = ?", (existing["id"],)).fetchone()
+            return dict(existing), False
+
         conn.execute("""
             INSERT INTO comments (account_id, platform, platform_comment_id, platform_video_id,
                 platform_parent_id, video_title, video_description, video_url,
@@ -766,13 +910,27 @@ def upsert_comment(data: dict) -> dict:
             "comment_text": data["comment_text"],
             "comment_date": data.get("comment_date"),
             "like_count": data.get("like_count", 0),
-            "has_owner_reply": data.get("has_owner_reply", 0),
+            "has_owner_reply": int(bool(data.get("has_owner_reply", 0))),
         })
         row = conn.execute(
             "SELECT * FROM comments WHERE account_id = ? AND platform_comment_id = ?",
             (data["account_id"], data["platform_comment_id"])
         ).fetchone()
-        return dict(row)
+        return dict(row), True
+
+
+def upsert_comment(data: dict) -> dict:
+    row, _ = upsert_comment_ex(data)
+    return row
+
+
+def find_comment_by_platform_id(account_id: int, platform_comment_id: str):
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM comments WHERE account_id = ? AND platform_comment_id = ?",
+            (account_id, platform_comment_id),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def get_comments(account_id: int, reply_status: str = None, platform: str = None,
@@ -821,19 +979,16 @@ def update_comment(comment_id: int, data: dict):
     fields = {k: v for k, v in data.items() if k in allowed}
     if not fields:
         return get_comment(comment_id)
-    fields["updated_at"] = "datetime('now')"
     set_clauses = []
     params = []
     for k, v in fields.items():
-        if v == "datetime('now')":
-            set_clauses.append(f"{k} = datetime('now')")
-        else:
-            set_clauses.append(f"{k} = ?")
-            params.append(v)
+        set_clauses.append(f"{k} = ?")
+        params.append(v)
+    set_clauses.append("updated_at = datetime('now')")
     params.append(comment_id)
     with get_db() as conn:
         conn.execute(f"UPDATE comments SET {', '.join(set_clauses)} WHERE id = ?", params)
-        return get_comment(comment_id)
+    return get_comment(comment_id)
 
 
 def get_comment_stats(account_id: int):
@@ -893,7 +1048,7 @@ def add_film(data: dict) -> dict:
             "title": data.get("title", ""),
             "fb_description": data.get("fb_description", ""),
             "yt_description": data.get("yt_description", ""),
-            "yt_tags": json.dumps(data.get("yt_tags", [])),
+            "yt_tags": _normalize_yt_tags(data.get("yt_tags")),
             "yt_category": data.get("yt_category", "22"),
             "yt_privacy": data.get("yt_privacy", "public"),
             "fb_account_id": data.get("fb_account_id"),
@@ -924,7 +1079,7 @@ def get_films(status: str = None, fb_account_id: int = None, limit: int = 200):
             conditions.append("fb_status = 'draft' AND yt_status = 'draft'")
         elif status == "failed":
             conditions.append("(fb_status = 'failed' OR yt_status = 'failed')")
-        if fb_account_id:
+        if fb_account_id is not None:
             conditions.append("fb_account_id = ?")
             params.append(fb_account_id)
         query = "SELECT * FROM films"
@@ -936,32 +1091,32 @@ def get_films(status: str = None, fb_account_id: int = None, limit: int = 200):
 
 
 def update_film(film_id: int, data: dict):
+    allowed = [
+        "video_filename", "original_filename", "file_size",
+        "title", "fb_description", "yt_description", "yt_tags", "yt_category", "yt_privacy",
+        "thumbnail_filename", "subtitle_filename", "duration",
+        "fb_account_id", "fb_publish_date", "fb_status", "fb_video_id", "fb_permalink",
+        "fb_error", "fb_published_at",
+        "yt_account_id", "yt_publish_date", "yt_status", "yt_video_id", "yt_url",
+        "yt_error", "yt_published_at",
+        "topic_prefixes", "fb_comment_template",
+    ]
+    fields = []
+    values = {}
+    for key in allowed:
+        if key in data:
+            fields.append(f"{key} = :{key}")
+            val = data[key]
+            if key == "yt_tags":
+                val = _normalize_yt_tags(val)
+            # Normalize ISO datetime-local strings ('YYYY-MM-DDTHH:MM') to
+            # 'YYYY-MM-DD HH:MM' so string-comparison in scheduler works.
+            if key in ("fb_publish_date", "yt_publish_date") and isinstance(val, str):
+                val = _normalize_publish_date(val)
+            values[key] = val
+    if not fields:
+        return get_film(film_id)
     with get_db() as conn:
-        fields = []
-        values = {}
-        allowed = [
-            "video_filename", "original_filename", "file_size",
-            "title", "fb_description", "yt_description", "yt_tags", "yt_category", "yt_privacy",
-            "thumbnail_filename", "subtitle_filename", "duration",
-            "fb_account_id", "fb_publish_date", "fb_status", "fb_video_id", "fb_permalink",
-            "fb_error", "fb_published_at",
-            "yt_account_id", "yt_publish_date", "yt_status", "yt_video_id", "yt_url",
-            "yt_error", "yt_published_at",
-            "topic_prefixes", "fb_comment_template",
-        ]
-        for key in allowed:
-            if key in data:
-                fields.append(f"{key} = :{key}")
-                val = data[key]
-                if key == "yt_tags" and isinstance(val, list):
-                    val = json.dumps(val)
-                # Normalize ISO datetime-local strings ('YYYY-MM-DDTHH:MM') to
-                # 'YYYY-MM-DD HH:MM' so string-comparison in scheduler works.
-                if key in ("fb_publish_date", "yt_publish_date") and isinstance(val, str):
-                    val = val.replace("T", " ")[:16] if "T" in val else val
-                values[key] = val
-        if not fields:
-            return get_film(film_id)
         fields.append("updated_at = datetime('now')")
         values["id"] = film_id
         conn.execute(f"UPDATE films SET {', '.join(fields)} WHERE id = :id", values)
@@ -975,6 +1130,7 @@ def delete_film(film_id: int):
 
 def get_films_due_for_publish(platform: str, now_iso: str):
     """Get films ready to publish on a platform (status=scheduled, date <= now)."""
+    platform = _validate_film_platform(platform)
     status_col = f"{platform}_status"
     date_col = f"{platform}_publish_date"
     account_col = f"{platform}_account_id"
@@ -984,6 +1140,19 @@ def get_films_due_for_publish(platform: str, now_iso: str):
             (now_iso,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def claim_film_for_publish(film_id: int, platform: str):
+    """Atomically claim a scheduled film for publishing on a platform."""
+    platform = _validate_film_platform(platform)
+    status_col = f"{platform}_status"
+    with get_db() as conn:
+        row = conn.execute(
+            f"UPDATE films SET {status_col} = 'publishing', updated_at = datetime('now') "
+            f"WHERE id = ? AND {status_col} = 'scheduled' RETURNING *",
+            (film_id,)
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def _split_prefixes(raw: str) -> list:
@@ -1001,7 +1170,6 @@ def _filename_matches_prefixes(filename: str, prefixes: list) -> bool:
     if not prefixes:
         return False
     base = (filename or "").lower()
-    # Strip extension and common reel suffix
     for p in prefixes:
         if base.startswith(p + "_") or base.startswith(p + "-") or base == p or base.startswith(p + "."):
             return True
@@ -1065,59 +1233,31 @@ def get_film_stats():
 
 # ── Film Schedule ─────────────────────────────────────────────────
 
-def get_film_schedule():
-    with get_db() as conn:
-        row = conn.execute("SELECT * FROM film_schedule WHERE id = 1").fetchone()
-        return dict(row) if row else None
+def _parse_hhmm(time_str: str, fallback: tuple[int, int] = (12, 0)) -> tuple[int, int]:
+    try:
+        parts = (time_str or "").strip().split(":")
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h, m
+    except (ValueError, IndexError, AttributeError):
+        pass
+    return fallback
 
 
-def update_film_schedule(data: dict) -> dict:
-    with get_db() as conn:
-        allowed = [
-            "fb_account_id", "fb_publish_time", "fb_day_of_week", "fb_enabled", "fb_start_date",
-            "yt_account_id", "yt_publish_time", "yt_day_of_week", "yt_enabled", "yt_start_date",
-        ]
-        filtered = {k: v for k, v in data.items() if k in allowed}
-        # Upsert: try update first, insert if not exists
-        existing = conn.execute("SELECT id FROM film_schedule WHERE id = 1").fetchone()
-        if existing:
-            fields = [f"{k} = :{k}" for k in filtered]
-            fields.append("updated_at = datetime('now')")
-            filtered["id"] = 1
-            conn.execute(f"UPDATE film_schedule SET {', '.join(fields)} WHERE id = :id", filtered)
-        else:
-            filtered["id"] = 1
-            cols = ", ".join(filtered.keys())
-            placeholders = ", ".join(f":{k}" for k in filtered.keys())
-            conn.execute(f"INSERT INTO film_schedule ({cols}) VALUES ({placeholders})", filtered)
-        return dict(conn.execute("SELECT * FROM film_schedule WHERE id = 1").fetchone())
-
-
-def get_next_film_slot(platform: str) -> tuple:
-    """Return (next_date_str, account_id) for the next available film slot on a platform."""
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-
-    schedule = get_film_schedule()
-    if not schedule or not schedule.get(f"{platform}_enabled"):
-        return None, None
-
-    account_id = schedule.get(f"{platform}_account_id")
-    publish_time = schedule.get(f"{platform}_publish_time", "12:00")
-    dow = schedule.get(f"{platform}_day_of_week", "*")
-
-    if not account_id:
-        return None, None
-
+def _find_next_film_slot(platform: str, account_id: int, publish_time: str,
+                         dow: str, configured_start: str | None) -> tuple:
+    platform = _validate_film_platform(platform)
     all_days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-    if dow == "*":
+    if not dow or dow == "*":
         allowed = set(all_days)
     else:
-        allowed = set(d.strip().lower()[:3] for d in dow.split(","))
+        allowed = {d.strip().lower()[:3] for d in dow.split(",") if d.strip()}
+    if not allowed:
+        return None, None
 
-    tz = ZoneInfo(os.environ.get("SMM_TIMEZONE", "Europe/Warsaw"))
+    tz = ZoneInfo(_default_timezone())
+    now = datetime.now(tz)
 
-    # Find the latest scheduled film date for this platform
     with get_db() as conn:
         row = conn.execute(
             f"SELECT MAX({platform}_publish_date) FROM films "
@@ -1126,11 +1266,7 @@ def get_next_film_slot(platform: str) -> tuple:
         ).fetchone()
         latest = row[0] if row else None
 
-    # Determine earliest possible start date
-    min_start = (datetime.now(tz) + timedelta(days=1)).date()
-
-    # Respect configured start date (don't schedule before it)
-    configured_start = schedule.get(f"{platform}_start_date")
+    min_start = (now + timedelta(days=1)).date()
     if configured_start:
         try:
             configured = datetime.fromisoformat(configured_start.replace(" ", "T")).date()
@@ -1148,19 +1284,60 @@ def get_next_film_slot(platform: str) -> tuple:
     else:
         start_date = min_start
 
-    h, m = map(int, publish_time.split(":"))
-
+    h, m = _parse_hhmm(publish_time, (12, 0))
     for offset in range(365):
         candidate = start_date + timedelta(days=offset)
-        day_name = candidate.strftime("%a").lower()[:3]
-        if day_name in allowed:
+        if candidate.strftime("%a").lower()[:3] in allowed:
             slot_dt = datetime(candidate.year, candidate.month, candidate.day, h, m, tzinfo=tz)
-            # Skip past slots
-            if slot_dt <= datetime.now(tz):
-                continue
-            return slot_dt.strftime("%Y-%m-%d %H:%M"), account_id
-
+            if slot_dt > now:
+                return slot_dt.strftime("%Y-%m-%d %H:%M"), account_id
     return None, None
+
+
+def get_film_schedule():
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM film_schedule WHERE id = 1").fetchone()
+        return dict(row) if row else None
+
+
+def update_film_schedule(data: dict) -> dict:
+    allowed = [
+        "fb_account_id", "fb_publish_time", "fb_day_of_week", "fb_enabled", "fb_start_date",
+        "yt_account_id", "yt_publish_time", "yt_day_of_week", "yt_enabled", "yt_start_date",
+    ]
+    filtered = {k: v for k, v in data.items() if k in allowed}
+    with get_db() as conn:
+        existing = conn.execute("SELECT id FROM film_schedule WHERE id = 1").fetchone()
+        if existing:
+            fields = [f"{k} = :{k}" for k in filtered] + ["updated_at = datetime('now')"]
+            filtered["id"] = 1
+            conn.execute(f"UPDATE film_schedule SET {', '.join(fields)} WHERE id = :id", filtered)
+        else:
+            filtered["id"] = 1
+            cols = ", ".join(filtered.keys())
+            placeholders = ", ".join(f":{k}" for k in filtered.keys())
+            conn.execute(f"INSERT INTO film_schedule ({cols}) VALUES ({placeholders})", filtered)
+    return get_film_schedule()
+
+
+def get_next_film_slot(platform: str) -> tuple:
+    """Return (next_date_str, account_id) for the next available film slot on a platform."""
+    platform = _validate_film_platform(platform)
+    schedule = get_film_schedule()
+    if not schedule or not schedule.get(f"{platform}_enabled"):
+        return None, None
+
+    account_id = schedule.get(f"{platform}_account_id")
+    if not account_id:
+        return None, None
+
+    return _find_next_film_slot(
+        platform=platform,
+        account_id=account_id,
+        publish_time=schedule.get(f"{platform}_publish_time", "12:00"),
+        dow=schedule.get(f"{platform}_day_of_week", "*"),
+        configured_start=schedule.get(f"{platform}_start_date"),
+    )
 
 
 # ── Per-account FB Film Schedule ──────────────────────────────────
@@ -1191,60 +1368,23 @@ def update_film_schedule_fb(account_id: int, data: dict) -> dict:
             filtered["account_id"] = account_id
             cols = ", ".join(filtered.keys())
             placeholders = ", ".join(f":{k}" for k in filtered.keys())
-            conn.execute(f"INSERT INTO film_schedule_fb (account_id, {cols}) VALUES (:account_id, {placeholders})", filtered)
+            conn.execute(f"INSERT INTO film_schedule_fb ({cols}) VALUES ({placeholders})", filtered)
     return get_film_schedule_fb(account_id)
 
 
 def get_next_film_slot_fb(account_id: int) -> tuple:
     """Return (next_date_str, account_id) for the next available film slot for a specific FB account."""
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-
     schedule = get_film_schedule_fb(account_id)
     if not schedule or not schedule.get("enabled"):
         return None, None
 
-    publish_time = schedule.get("publish_time", "12:00")
-    dow = schedule.get("day_of_week", "*")
-    all_days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-    allowed = set(all_days) if dow == "*" else set(d.strip().lower()[:3] for d in dow.split(","))
-
-    tz = ZoneInfo(os.environ.get("SMM_TIMEZONE", "Europe/Warsaw"))
-
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT MAX(fb_publish_date) FROM films WHERE fb_status = 'scheduled' AND fb_account_id = ?",
-            (account_id,)
-        ).fetchone()
-        latest = row[0] if row else None
-
-    min_start = (datetime.now(tz) + timedelta(days=1)).date()
-    configured_start = schedule.get("start_date")
-    if configured_start:
-        try:
-            configured = datetime.fromisoformat(configured_start.replace(" ", "T")).date()
-            if configured > min_start:
-                min_start = configured
-        except (ValueError, AttributeError):
-            pass
-
-    if latest:
-        try:
-            after_latest = datetime.fromisoformat(latest.replace(" ", "T")).date() + timedelta(days=1)
-            start_date = max(after_latest, min_start)
-        except (ValueError, AttributeError):
-            start_date = min_start
-    else:
-        start_date = min_start
-
-    h, m = map(int, publish_time.split(":"))
-    for offset in range(365):
-        candidate = start_date + timedelta(days=offset)
-        if candidate.strftime("%a").lower()[:3] in allowed:
-            slot_dt = datetime(candidate.year, candidate.month, candidate.day, h, m, tzinfo=tz)
-            if slot_dt > datetime.now(tz):
-                return slot_dt.strftime("%Y-%m-%d %H:%M"), account_id
-    return None, None
+    return _find_next_film_slot(
+        platform="fb",
+        account_id=account_id,
+        publish_time=schedule.get("publish_time", "12:00"),
+        dow=schedule.get("day_of_week", "*"),
+        configured_start=schedule.get("start_date"),
+    )
 
 
 def film_is_ready_fb(film: dict) -> bool:
@@ -1300,8 +1440,26 @@ def get_ai_settings():
         return dict(row) if row else None
 
 
-def upsert_ai_settings(data: dict):
+def get_ai_settings_by_provider(provider: str):
     with get_db() as conn:
+        row = conn.execute("SELECT * FROM ai_settings WHERE provider = ?", (provider,)).fetchone()
+        return dict(row) if row else None
+
+
+def upsert_ai_settings(data: dict):
+    provider = data["provider"]
+    model_name = data["model_name"]
+    api_key = (data.get("api_key") or "").strip()
+
+    with get_db() as conn:
+        if not api_key:
+            existing = conn.execute(
+                "SELECT api_key FROM ai_settings WHERE provider = ?", (provider,)
+            ).fetchone()
+            if not existing or not existing["api_key"]:
+                raise ValueError(f"API key is required to configure provider '{provider}'")
+            api_key = existing["api_key"]
+
         conn.execute("""
             INSERT INTO ai_settings (provider, api_key, model_name, active, updated_at)
             VALUES (:provider, :api_key, :model_name, 1, datetime('now'))
@@ -1310,10 +1468,10 @@ def upsert_ai_settings(data: dict):
                 model_name = excluded.model_name,
                 active = 1,
                 updated_at = datetime('now')
-        """, data)
+        """, {"provider": provider, "api_key": api_key, "model_name": model_name})
         # Deactivate other providers
-        conn.execute("UPDATE ai_settings SET active = 0 WHERE provider != ?", (data["provider"],))
-        return get_ai_settings()
+        conn.execute("UPDATE ai_settings SET active = 0 WHERE provider != ?", (provider,))
+    return get_ai_settings()
 
 
 def get_comment_tone(account_id: int):
@@ -1332,4 +1490,4 @@ def upsert_comment_tone(account_id: int, data: dict):
                 custom_tone = excluded.custom_tone,
                 updated_at = datetime('now')
         """, (account_id, data.get("tone_preset", "friendly"), data.get("custom_tone", "")))
-        return get_comment_tone(account_id)
+    return get_comment_tone(account_id)

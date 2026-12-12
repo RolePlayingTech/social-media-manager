@@ -26,7 +26,7 @@ SUPPORTED_FORMATS="mp4 mov avi mkv webm"
 
 # Load token from .env automatically
 if [ -z "${SMM_API_TOKEN:-}" ] && [ -f "${APP_DIR}/.env" ]; then
-    SMM_API_TOKEN=$(grep -E '^SMM_API_TOKEN=' "${APP_DIR}/.env" | cut -d'=' -f2-)
+    SMM_API_TOKEN=$(grep -E '^SMM_API_TOKEN=' "${APP_DIR}/.env" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true)
 fi
 API_TOKEN="${SMM_API_TOKEN:?Could not find SMM_API_TOKEN (set it or check .env)}"
 
@@ -196,7 +196,7 @@ for i in "${!VIDEO_FILES[@]}"; do
         -sf -X POST
         -H "Authorization: Bearer ${API_TOKEN}"
         -F "files=@${VIDEO_FILE}"
-        -F "video_type=${VIDEO_TYPE}"
+        --form-string "video_type=${VIDEO_TYPE}"
     )
 
     EXTRAS=""

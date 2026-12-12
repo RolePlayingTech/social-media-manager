@@ -6,10 +6,10 @@ Run: python3 interleave_queue.py [--account-id N] [--dry-run] [--seed N]
 """
 
 import argparse
-import re
-from collections import defaultdict, OrderedDict, deque
 import heapq
 import random
+import re
+from collections import OrderedDict, defaultdict, deque
 
 import database as db
 
@@ -61,7 +61,7 @@ def interleave(items: list, key_fn, seed: int = 42) -> list:
 def adjacency_count(items: list, key_fn) -> int:
     """Number of consecutive same-key adjacencies."""
     return sum(
-        1 for a, b in zip(items, items[1:])
+        1 for a, b in zip(items, items[1:], strict=False)
         if key_fn(a) == key_fn(b)
     )
 
@@ -83,7 +83,7 @@ def main():
 
     by_account = defaultdict(list)
     for r in rows:
-        if args.account_id and r["account_id"] != args.account_id:
+        if args.account_id is not None and r["account_id"] != args.account_id:
             continue
         by_account[r["account_id"]].append(dict(r))
 

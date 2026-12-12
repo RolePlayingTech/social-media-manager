@@ -7,16 +7,18 @@ A self-hosted social media publishing queue manager for **Instagram**, **Faceboo
 ## Features
 
 - **Multi-account support** — manage multiple Instagram+Facebook pairs and YouTube channels from one dashboard
-- **Video queue** with drag-and-drop reordering and estimated publish dates
-- **Automated scheduling** — per-account publish times, daily limits, day-of-week rules
-- **Per-video platform targeting** — publish to Instagram only, Facebook only, or both
+- **Video queue** with drag-and-drop reordering, direct position editing, cross-account copying, and estimated publish dates
+- **Automated scheduling** — per-account publish times, daily limits, day-of-week rules, and automatic Instagram Stories
+- **Long-form film pipeline** — upload multi-GB horizontal films with custom thumbnails, SRT/VTT captions, per-account schedules, and automatic reel-to-film comment linking
+- **Per-video platform targeting** — publish to Instagram only, Facebook only, or both, with Trial Reels support and idempotent partial-failure retries
 - **Separate captions** for Instagram and Facebook per video
+- **Comments & AI replies** — fetch comments across YouTube, Instagram, and Facebook, draft/edit/import/export replies, or generate replies using Anthropic, OpenAI, or Google Gemini
 - **YouTube OAuth2** — built-in authorization flow, no manual token management
-- **SRT subtitle upload** for YouTube videos
-- **Bulk upload** via SSH scripts for server-side batch operations
+- **SRT subtitle upload** for YouTube and Facebook videos
+- **Bulk upload** via SSH/HTTP scripts for batch operations
 - **Sync published content** — import your existing posts from Instagram, Facebook, and YouTube APIs
 - **Published video browser** with platform filtering and date sorting
-- **Dark minimal UI** — responsive, fast, zero dependencies
+- **Dark minimal UI** — responsive, fast, zero frontend build dependencies, works both behind nginx (`/social-admin-v2/`) and directly on `http://127.0.0.1:8902/`
 
 ## Requirements
 
@@ -295,9 +297,28 @@ social-admin-v2/
 └── db.sqlite3          # Database (gitignored)
 ```
 
+## Testing & Quality Checks
+
+Run the full test suite (database, API, scheduler, publisher, AI client, queue interleaving):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Run static checks:
+
+```bash
+ruff check .
+node --check static/js/app.js
+bash -n scripts/*.sh
+```
+
 ## Security Notes
 
-- All API tokens and credentials are stored in `.env` (never committed)
+- All API tokens and dashboard credentials are stored in `.env` (never committed) and validated as non-empty at startup
+- Login attempts on `/api/login` are rate-limited per client IP against brute-force attacks
+- API responses mask stored platform credentials (`***configured***`) outside `/api/accounts/:id/tokens`
+- File uploads and media serving enforce strict path containment (`os.path.commonpath`) and streaming size limits
 - Facebook/YouTube tokens are stored in the SQLite database
 - The `.gitignore` excludes `.env`, `db.sqlite3`, `uploads/`, and `app.log`
 - nginx is configured to deny access to `.py`, `.env`, `.sqlite3`, and `.log` files

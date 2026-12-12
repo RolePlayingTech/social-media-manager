@@ -90,7 +90,7 @@ API_BASE="http://127.0.0.1:8902"
 
 # Load token
 if [ -z "${SMM_API_TOKEN:-}" ] && [ -f "${APP_DIR}/.env" ]; then
-    SMM_API_TOKEN=$(grep -E '^SMM_API_TOKEN=' "${APP_DIR}/.env" | cut -d'=' -f2-)
+    SMM_API_TOKEN=$(grep -E '^SMM_API_TOKEN=' "${APP_DIR}/.env" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true)
 fi
 API_TOKEN="${SMM_API_TOKEN:?Set SMM_API_TOKEN (or add to .env)}"
 
@@ -151,16 +151,23 @@ CATEGORY="22"
 PRIVACY="public"
 TAGS=""
 
+require_opt_val() {
+    if [ "$2" -lt 2 ]; then
+        echo -e "${RED}Opcja $1 wymaga wartości${NC}"
+        exit 1
+    fi
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
-        --fb)       FB_ACCOUNT="$2"; shift 2 ;;
-        --fb-date)  FB_DATE="$2"; shift 2 ;;
-        --yt)       YT_ACCOUNT="$2"; shift 2 ;;
-        --yt-date)  YT_DATE="$2"; shift 2 ;;
-        --title)    TITLE="$2"; shift 2 ;;
-        --category) CATEGORY="$2"; shift 2 ;;
-        --privacy)  PRIVACY="$2"; shift 2 ;;
-        --tags)     TAGS="$2"; shift 2 ;;
+        --fb)       require_opt_val "$1" $#; FB_ACCOUNT="$2"; shift 2 ;;
+        --fb-date)  require_opt_val "$1" $#; FB_DATE="$2"; shift 2 ;;
+        --yt)       require_opt_val "$1" $#; YT_ACCOUNT="$2"; shift 2 ;;
+        --yt-date)  require_opt_val "$1" $#; YT_DATE="$2"; shift 2 ;;
+        --title)    require_opt_val "$1" $#; TITLE="$2"; shift 2 ;;
+        --category) require_opt_val "$1" $#; CATEGORY="$2"; shift 2 ;;
+        --privacy)  require_opt_val "$1" $#; PRIVACY="$2"; shift 2 ;;
+        --tags)     require_opt_val "$1" $#; TAGS="$2"; shift 2 ;;
         --list)     exec "$0" --list ;;
         --help|-h)  show_help ;;
         -*)         echo -e "${RED}Nieznana opcja: $1${NC}"; exit 1 ;;
@@ -355,7 +362,7 @@ fi
 # ── Header ───────────────────────────────────────────────────────────
 
 FILE_SIZE=$(stat -c%s "$VIDEO_FILE" 2>/dev/null || stat -f%z "$VIDEO_FILE" 2>/dev/null || echo "?")
-FILE_SIZE_MB=$(python3 -c "print(f'{${FILE_SIZE}/1024/1024:.1f}')" 2>/dev/null || echo "?")
+FILE_SIZE_MB=$(python3 -c "import sys; print(f'{int(sys.argv[1])/1024/1024:.1f}')" "$FILE_SIZE" 2>/dev/null || echo "?")
 
 echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}"
 echo -e "${BLUE}  Social Media Manager - Film Upload${NC}"
@@ -364,12 +371,12 @@ echo -e "  Film:       ${BOLD}${BASENAME}${NC} (${FILE_SIZE_MB} MB)"
 echo -e "  Tytuł:      ${CYAN}${TITLE}${NC}"
 
 if [ -n "$FB_ACCOUNT_ID" ]; then
-    echo -e "  Facebook:   ${GREEN}${FB_ACCOUNT_NAME}${NC} → ${FB_DATE}"
+    echo -e "  Facebook:   ${GREEN}${FB_ACCOUNT_NAME}${NC} → ${FB_DATE:-z harmonogramu}"
 elif [ -z "$FB_ACCOUNT" ]; then
     echo -e "  Facebook:   ${CYAN}z harmonogramu${NC}"
 fi
 if [ -n "$YT_ACCOUNT_ID" ]; then
-    echo -e "  YouTube:    ${GREEN}${YT_ACCOUNT_NAME}${NC} → ${YT_DATE}"
+    echo -e "  YouTube:    ${GREEN}${YT_ACCOUNT_NAME}${NC} → ${YT_DATE:-z harmonogramu}"
     echo -e "  Prywatność: ${PRIVACY}"
     echo -e "  Kategoria:  ${CATEGORY}"
     [ -n "$TAGS" ] && echo -e "  Tagi:       ${TAGS}"
@@ -394,9 +401,9 @@ CURL_ARGS=(
     -X POST
     -H "Authorization: Bearer ${API_TOKEN}"
     -F "video=@${VIDEO_FILE}"
-    -F "title=${TITLE}"
-    -F "yt_category=${CATEGORY}"
-    -F "yt_privacy=${PRIVACY}"
+    --form-string "title=${TITLE}"
+    --form-string "yt_category=${CATEGORY}"
+    --form-string "yt_privacy=${PRIVACY}"
 )
 
 if [ -n "$THUMBNAIL" ]; then
@@ -416,17 +423,17 @@ if [ -n "$YT_DESC_FILE" ]; then
 fi
 
 if [ -n "$TAGS" ]; then
-    CURL_ARGS+=(-F "yt_tags=${TAGS}")
+    CURL_ARGS+=(--form-string "yt_tags=${TAGS}")
 fi
 
 if [ -n "$FB_ACCOUNT_ID" ]; then
-    CURL_ARGS+=(-F "fb_account_id=${FB_ACCOUNT_ID}")
-    [ -n "$FB_DATE" ] && CURL_ARGS+=(-F "fb_publish_date=${FB_DATE}")
+    CURL_ARGS+=(--form-string "fb_account_id=${FB_ACCOUNT_ID}")
+    [ -n "$FB_DATE" ] && CURL_ARGS+=(--form-string "fb_publish_date=${FB_DATE}")
 fi
 
 if [ -n "$YT_ACCOUNT_ID" ]; then
-    CURL_ARGS+=(-F "yt_account_id=${YT_ACCOUNT_ID}")
-    [ -n "$YT_DATE" ] && CURL_ARGS+=(-F "yt_publish_date=${YT_DATE}")
+    CURL_ARGS+=(--form-string "yt_account_id=${YT_ACCOUNT_ID}")
+    [ -n "$YT_DATE" ] && CURL_ARGS+=(--form-string "yt_publish_date=${YT_DATE}")
 fi
 
 RESPONSE=$(curl "${CURL_ARGS[@]}" "${API_BASE}/api/films/upload" 2>&1)

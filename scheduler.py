@@ -3,11 +3,17 @@ Social Media Manager - Scheduler
 Automated publishing based on per-account schedules using APScheduler.
 """
 
-import logging
 import json
+import logging
 import os
+import random
 import shutil
-from datetime import datetime, date
+import subprocess
+import tempfile
+import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -19,8 +25,14 @@ logger = logging.getLogger("scheduler")
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 
 TIMEZONE = os.environ.get("SMM_TIMEZONE", "Europe/Warsaw")
+IG_STORY_MAX_SECONDS = 59.0
+
 scheduler = BackgroundScheduler(timezone=TIMEZONE)
 _active_jobs = {}
+
+
+def _now_tz() -> datetime:
+    return datetime.now(ZoneInfo(TIMEZONE))
 
 
 def process_account_publish(account_id: int):
@@ -33,11 +45,11 @@ def process_account_publish(account_id: int):
     if not schedule or not schedule["enabled"]:
         return
 
-    # Check day of week
-    today_dow = date.today().strftime("%a").lower()[:3]
+    # Check day of week in configured timezone
+    today_dow = _now_tz().strftime("%a").lower()[:3]
     allowed_days = schedule.get("day_of_week", "*")
     if allowed_days != "*":
-        days = [d.strip().lower()[:3] for d in allowed_days.split(",")]
+        days = [d.strip().lower()[:3] for d in allowed_days.split(",") if d.strip()]
         if today_dow not in days:
             logger.info(f"Account {account_id}: skipping, {today_dow} not in {days}")
             return
@@ -59,6 +71,39 @@ def process_account_publish(account_id: int):
     do_publish(account, video)
 
 
+def _extract_platform_results(results: dict) -> dict:
+    """Extract platform IDs, permalinks, and comment results so partial successes are preserved."""
+    update = {}
+    if "instagram" in results and results["instagram"].get("success"):
+        update["ig_media_id"] = results["instagram"].get("media_id")
+        update["ig_permalink"] = results["instagram"].get("permalink")
+    if "facebook" in results and results["facebook"].get("success"):
+        update["fb_video_id"] = results["facebook"].get("video_id")
+        update["fb_permalink"] = results["facebook"].get("permalink")
+    if "youtube" in results and results["youtube"].get("success"):
+        update["yt_video_id"] = results["youtube"].get("video_id")
+        update["yt_url"] = results["youtube"].get("url")
+    if "facebook_comment" in results:
+        cr = results["facebook_comment"]
+        if cr.get("success"):
+            update["fb_comment_posted"] = 1
+            update["fb_comment_id"] = cr.get("comment_id")
+            update["fb_comment_error"] = None
+        else:
+            update["fb_comment_posted"] = 0
+            update["fb_comment_error"] = cr.get("error", "")
+    if "youtube_comment" in results:
+        cr = results["youtube_comment"]
+        if cr.get("success"):
+            update["yt_comment_posted"] = 1
+            update["yt_comment_id"] = cr.get("comment_id")
+            update["yt_comment_error"] = None
+        else:
+            update["yt_comment_posted"] = 0
+            update["yt_comment_error"] = cr.get("error", "")
+    return update
+
+
 def do_publish(account: dict, video: dict):
     """Execute the publishing process for a video."""
     video_path = os.path.join(UPLOAD_DIR, str(account["id"]), "queue", video["filename"])
@@ -67,55 +112,31 @@ def do_publish(account: dict, video: dict):
         db.update_video(video["id"], {"status": "failed", "error_message": "File not found"})
         return
 
-    # Status already set to 'publishing' by atomic claim in get_next_queued_video()
-
     try:
         results = publisher.publish_video(account, video, video_path)
 
-        update_data = {"published_at": datetime.now().isoformat()}
-
         if not results:
-            update_data["status"] = "failed"
-            update_data["error_message"] = "No platforms configured for publishing"
             logger.error(f"Video {video['id']}: no platforms configured")
-            db.update_video(video["id"], update_data)
+            db.update_video(video["id"], {
+                "status": "failed",
+                "error_message": "No platforms configured for publishing",
+            })
             return
 
+        # Always save any platform IDs that succeeded (enables idempotent retry on partial failures)
+        update_data = _extract_platform_results(results)
+
         # *_comment results are best-effort follow-ups — don't fail the whole publish if they error
-        success_results = {k: v for k, v in results.items()
-                           if k not in ("facebook_comment", "youtube_comment")}
-        all_success = all(r.get("success") for r in success_results.values())
+        success_results = {
+            k: v for k, v in results.items()
+            if k not in ("facebook_comment", "youtube_comment")
+        }
+        all_success = bool(success_results) and all(r.get("success") for r in success_results.values())
 
         if all_success:
             update_data["status"] = "published"
-            # Extract platform-specific IDs
-            if "instagram" in results:
-                update_data["ig_media_id"] = results["instagram"].get("media_id")
-                update_data["ig_permalink"] = results["instagram"].get("permalink")
-            if "facebook" in results:
-                update_data["fb_video_id"] = results["facebook"].get("video_id")
-                update_data["fb_permalink"] = results["facebook"].get("permalink")
-            if "youtube" in results:
-                update_data["yt_video_id"] = results["youtube"].get("video_id")
-                update_data["yt_url"] = results["youtube"].get("url")
-            if "facebook_comment" in results:
-                cr = results["facebook_comment"]
-                if cr.get("success"):
-                    update_data["fb_comment_posted"] = 1
-                    update_data["fb_comment_id"] = cr.get("comment_id")
-                    update_data["fb_comment_error"] = None
-                else:
-                    update_data["fb_comment_posted"] = 0
-                    update_data["fb_comment_error"] = cr.get("error", "")
-            if "youtube_comment" in results:
-                cr = results["youtube_comment"]
-                if cr.get("success"):
-                    update_data["yt_comment_posted"] = 1
-                    update_data["yt_comment_id"] = cr.get("comment_id")
-                    update_data["yt_comment_error"] = None
-                else:
-                    update_data["yt_comment_posted"] = 0
-                    update_data["yt_comment_error"] = cr.get("error", "")
+            update_data["published_at"] = _now_tz().isoformat()
+            update_data["error_message"] = None
 
             # Move to archive (avoid overwriting existing files)
             archive_dir = os.path.join(UPLOAD_DIR, str(account["id"]), "archive")
@@ -129,11 +150,13 @@ def do_publish(account: dict, video: dict):
                     counter += 1
             shutil.move(video_path, archive_path)
 
-            # Move caption and subtitle files too if they exist
+            # Move caption and subtitle sidecars too if they exist
+            src_stem = os.path.splitext(video_path)[0]
+            dst_stem = os.path.splitext(archive_path)[0]
             for ext in (".txt", ".srt"):
-                extra_path = video_path.rsplit(".", 1)[0] + ext
+                extra_path = src_stem + ext
                 if os.path.exists(extra_path):
-                    shutil.move(extra_path, os.path.join(archive_dir, os.path.basename(extra_path)))
+                    shutil.move(extra_path, dst_stem + ext)
 
             # Speed up for IG Stories if needed (instagram_facebook accounts only)
             if account.get("type") == "instagram_facebook":
@@ -142,8 +165,10 @@ def do_publish(account: dict, video: dict):
             logger.info(f"Video {video['id']} published successfully")
         else:
             errors = "; ".join(
-                f"{p}: {r.get('error', 'unknown')}" for p, r in results.items() if not r.get("success")
-            )
+                f"{p}: {r.get('error', 'unknown')}"
+                for p, r in success_results.items()
+                if not r.get("success")
+            ) or "Publishing failed"
             update_data["status"] = "failed"
             update_data["error_message"] = errors
             logger.error(f"Video {video['id']} publish failed: {errors}")
@@ -169,13 +194,10 @@ def do_publish(account: dict, video: dict):
         })
 
 
-import subprocess as _subprocess
-
-
 def _video_duration(path: str) -> float:
     """Return video duration in seconds using ffprobe, or 0 on error."""
     try:
-        result = _subprocess.run(
+        result = subprocess.run(
             ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
              "-of", "csv=p=0", path],
             capture_output=True, text=True, timeout=10,
@@ -187,7 +209,7 @@ def _video_duration(path: str) -> float:
 
 def _has_audio_stream(path: str) -> bool:
     try:
-        r = _subprocess.run(
+        r = subprocess.run(
             ["ffprobe", "-v", "quiet", "-select_streams", "a",
              "-show_entries", "stream=codec_type", "-of", "csv=p=0", path],
             capture_output=True, text=True, timeout=10,
@@ -197,19 +219,18 @@ def _has_audio_stream(path: str) -> bool:
         return False
 
 
-IG_STORY_MAX_SECONDS = 59.0
-
-
-def _speedup_video_to_60s(video_path: str) -> bool:
-    """Speed up video in-place so duration ≤ 60s. Returns True on success."""
+def _speedup_video_to_60s(video_path: str, output_path: str | None = None) -> bool:
+    """Speed up video so duration <= 59s.
+    If output_path is given, writes the result there without modifying video_path.
+    Otherwise replaces video_path in-place atomically. Returns True on success."""
     duration = _video_duration(video_path)
     if duration <= IG_STORY_MAX_SECONDS:
         return True
 
     speed = duration / IG_STORY_MAX_SECONDS
-    tmp_path = video_path + ".speedup_tmp.mp4"
+    tmp_path = output_path or (video_path + ".speedup_tmp.mp4")
 
-    # Build atempo chain (each filter instance supports 0.5–2.0x)
+    # Build atempo chain (each filter instance supports 0.5-2.0x)
     atempo_parts = []
     remaining = speed
     while remaining > 2.0:
@@ -230,16 +251,20 @@ def _speedup_video_to_60s(video_path: str) -> bool:
     cmd.append(tmp_path)
 
     try:
-        result = _subprocess.run(cmd, capture_output=True, timeout=300)
+        result = subprocess.run(cmd, capture_output=True, timeout=300)
         if result.returncode != 0:
             logger.error(f"[speedup] ffmpeg failed for {os.path.basename(video_path)}: "
                          f"{result.stderr[-300:].decode(errors='replace')}")
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
             return False
-        os.replace(tmp_path, video_path)
-        new_dur = _video_duration(video_path)
-        logger.info(f"[speedup] {os.path.basename(video_path)}: {duration:.1f}s → {new_dur:.1f}s ({speed:.2f}x)")
+        if output_path is None:
+            os.replace(tmp_path, video_path)
+            final_path = video_path
+        else:
+            final_path = output_path
+        new_dur = _video_duration(final_path)
+        logger.info(f"[speedup] {os.path.basename(video_path)}: {duration:.1f}s -> {new_dur:.1f}s ({speed:.2f}x)")
         return True
     except Exception as e:
         logger.error(f"[speedup] error for {video_path}: {e}")
@@ -252,7 +277,7 @@ def _speedup_video_to_60s(video_path: str) -> bool:
 
 
 def speedup_archive(account_id: int):
-    """Speed up all archive videos > 60s for this account (runs in background thread)."""
+    """Speed up all archive videos > 59s for this account (runs in background thread)."""
     archive_dir = os.path.join(UPLOAD_DIR, str(account_id), "archive")
     if not os.path.isdir(archive_dir):
         return
@@ -261,52 +286,44 @@ def speedup_archive(account_id: int):
         path = os.path.join(archive_dir, fn)
         dur = _video_duration(path)
         if dur > IG_STORY_MAX_SECONDS:
-            logger.info(f"[speedup] batch: {fn} {dur:.1f}s — processing…")
+            logger.info(f"[speedup] batch: {fn} {dur:.1f}s — processing...")
             _speedup_video_to_60s(path)
 
 
 def pick_story_video(account_id: int, schedule: dict) -> tuple:
-    """Return (video_path, filename) for a story, or (None, None) if nothing available."""
-    import random
+    """Return (video_path, filename) for a story, or (None, None) if nothing available.
+    Only probes/processes the single randomly selected candidate (never blocks on entire folder)."""
     source = schedule.get("story_source", "archive")
 
     if source == "queue_skip":
         skip = schedule.get("story_queue_skip", 5)
         candidates = db.get_story_candidates_queue(account_id, skip)
-        if not candidates:
-            logger.info(f"[story] account {account_id}: no queue candidates (skip={skip})")
-            return None, None
-        # Speedup any oversized candidates on the fly
-        valid = []
-        for c in candidates:
-            p = os.path.join(UPLOAD_DIR, str(account_id), "queue", c["filename"])
-            if not os.path.exists(p):
-                continue
-            if _video_duration(p) > IG_STORY_MAX_SECONDS:
-                _speedup_video_to_60s(p)
-            valid.append(c)
+        valid = [
+            c for c in candidates
+            if os.path.exists(os.path.join(UPLOAD_DIR, str(account_id), "queue", c["filename"]))
+        ]
         if not valid:
+            logger.info(f"[story] account {account_id}: no queue candidates (skip={skip})")
             return None, None
         chosen = random.choice(valid)
         return os.path.join(UPLOAD_DIR, str(account_id), "queue", chosen["filename"]), chosen["filename"]
 
-    # Default: archive — all files should be pre-processed, speedup as fallback
+    # Default: archive — pick one file first, then speedup on demand if needed
     filenames = db.get_story_candidate_archive(account_id)
     if not filenames:
         logger.info(f"[story] account {account_id}: archive empty")
         return None, None
-    for fn in filenames:
-        p = os.path.join(UPLOAD_DIR, str(account_id), "archive", fn)
-        if _video_duration(p) > IG_STORY_MAX_SECONDS:
-            _speedup_video_to_60s(p)
     filename = random.choice(filenames)
     video_path = os.path.join(UPLOAD_DIR, str(account_id), "archive", filename)
+    if _video_duration(video_path) > IG_STORY_MAX_SECONDS:
+        _speedup_video_to_60s(video_path)
     return video_path, filename
 
 
 def _delete_story_file(video_path: str):
-    """Delete a story video and its .txt sidecar after publishing."""
-    for path in (video_path, video_path.rsplit(".", 1)[0] + ".txt"):
+    """Delete an archived story video and its .txt sidecar after publishing."""
+    sidecar_txt = os.path.splitext(video_path)[0] + ".txt"
+    for path in (video_path, sidecar_txt):
         if os.path.exists(path):
             try:
                 os.unlink(path)
@@ -341,49 +358,72 @@ def process_account_story(account_id: int):
         logger.warning(f"[story] account {account_id}: no IG user_id configured")
         return
 
-    subdir = "queue" if schedule.get("story_source") == "queue_skip" else "archive"
-    video_url = publisher.get_video_url_for_api(account_id, filename, subdir=subdir)
-    if not video_url:
-        logger.error(f"[story] account {account_id}: tmpfiles upload failed for IG story")
-        return
+    is_queue_source = schedule.get("story_source") == "queue_skip"
+    temp_story_path = None
+    try:
+        upload_path = video_path
+        # Never mutate a queued reel in-place; render a temporary sped-up copy if > 59s
+        if is_queue_source and _video_duration(video_path) > IG_STORY_MAX_SECONDS:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+                temp_story_path = tf.name
+            if _speedup_video_to_60s(video_path, output_path=temp_story_path):
+                upload_path = temp_story_path
+            else:
+                logger.warning(f"[story] speedup failed for queued video {filename}; attempting original")
 
-    result = publisher.publish_story_to_instagram(
-        account["fb_access_token"], account["ig_user_id"], video_url
-    )
-    ig_ok = result.get("success", False)
-    db.add_publish_log({
-        "video_id": None, "account_id": account_id,
-        "platform": "ig_story",
-        "status": "success" if ig_ok else "failed",
-        "response_data": result,
-        "error_message": result.get("error"),
-    })
-    logger.info(f"[story] IG {'OK' if ig_ok else 'FAIL'}: {result.get('error', '')}")
+        video_url = publisher.upload_file_to_tmpfiles(upload_path, filename=filename)
+        if not video_url:
+            logger.error(f"[story] account {account_id}: tmpfiles upload failed for IG story")
+            return
 
-    if ig_ok:
-        _delete_story_file(video_path)
+        result = publisher.publish_story_to_instagram(
+            account["fb_access_token"], account["ig_user_id"], video_url
+        )
+        ig_ok = result.get("success", False)
+        db.add_publish_log({
+            "video_id": None, "account_id": account_id,
+            "platform": "ig_story",
+            "status": "success" if ig_ok else "failed",
+            "response_data": result,
+            "error_message": result.get("error"),
+        })
+        logger.info(f"[story] IG {'OK' if ig_ok else 'FAIL'}: {result.get('error', '')}")
+
+        # Only delete archived story files; NEVER delete files still scheduled in queue/
+        if ig_ok and not is_queue_source:
+            _delete_story_file(video_path)
+    finally:
+        if temp_story_path and os.path.exists(temp_story_path):
+            try:
+                os.unlink(temp_story_path)
+            except OSError:
+                pass
 
 
 def check_film_publishes():
     """Check for films due for publishing (runs every minute)."""
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M")
+    now = _now_tz().strftime("%Y-%m-%d %H:%M")
 
     for platform in ("fb", "yt"):
         due_films = db.get_films_due_for_publish(platform, now)
         if due_films:
             logger.info(f"[films:{platform}] {len(due_films)} due at {now}: "
-                        f"{[(f['id'], f.get('title','')[:40]) for f in due_films]}")
+                        f"{[(f['id'], f.get('title', '')[:40]) for f in due_films]}")
         for film in due_films:
             # Completeness check before publishing
             ready = db.film_is_ready_fb(film) if platform == "fb" else db.film_is_ready_yt(film)
             if not ready:
                 missing = []
-                if not (film.get("title") or "").strip(): missing.append("tytuł")
-                if platform == "fb" and not (film.get("fb_description") or "").strip(): missing.append("opis FB")
-                if platform == "yt" and not (film.get("yt_description") or "").strip(): missing.append("opis YT")
-                if not film.get("subtitle_filename"): missing.append("plik SRT")
-                if not film.get("thumbnail_filename"): missing.append("miniaturka")
+                if not (film.get("title") or "").strip():
+                    missing.append("tytuł")
+                if platform == "fb" and not (film.get("fb_description") or "").strip():
+                    missing.append("opis FB")
+                if platform == "yt" and not (film.get("yt_description") or "").strip():
+                    missing.append("opis YT")
+                if not film.get("subtitle_filename"):
+                    missing.append("plik SRT")
+                if not film.get("thumbnail_filename"):
+                    missing.append("miniaturka")
                 err = "Brak wymaganych pól: " + ", ".join(missing)
                 logger.error(f"[films:{platform}] film {film['id']} niekompletny — {err}")
                 db.update_film(film["id"], {f"{platform}_status": "draft", f"{platform}_error": err})
@@ -403,7 +443,12 @@ def check_film_publishes():
                                             f"{platform}_error": "Empty video_filename in DB (upload was incomplete)"})
                 continue
 
-            db.update_film(film["id"], {f"{platform}_status": "publishing"})
+            # Atomically claim the film to prevent concurrent duplicate publishes
+            claimed = db.claim_film_for_publish(film["id"], platform)
+            if not claimed:
+                logger.info(f"[films:{platform}] film {film['id']} already claimed, skipping")
+                continue
+
             film_dir = os.path.join(UPLOAD_DIR, "films", str(film["id"]))
             video_path = os.path.join(film_dir, video_filename)
             thumb_path = os.path.join(film_dir, film["thumbnail_filename"]) if film.get("thumbnail_filename") else None
@@ -415,7 +460,7 @@ def check_film_publishes():
                                             f"{platform}_error": f"Video file not found: {video_path}"})
                 continue
 
-            logger.info(f"[films:{platform}] film {film['id']} '{film.get('title','')[:60]}': "
+            logger.info(f"[films:{platform}] film {film['id']} '{film.get('title', '')[:60]}': "
                         f"publishing on '{account.get('name')}' (acc {account['id']}) — file={video_filename}")
 
             try:
@@ -427,8 +472,7 @@ def check_film_publishes():
                         thumbnail_path=thumb_path
                     )
                 else:
-                    import json as _json
-                    tags = _json.loads(film.get("yt_tags", "[]")) if isinstance(film.get("yt_tags"), str) else film.get("yt_tags", [])
+                    tags = db._parse_json_list(film.get("yt_tags"), [])
                     result = publisher.publish_film_to_youtube(
                         account["yt_client_id"], account["yt_client_secret"], account["yt_refresh_token"],
                         video_path, film.get("title", ""), film.get("yt_description", ""),
@@ -438,9 +482,11 @@ def check_film_publishes():
                     )
 
                 if result.get("success"):
-                    update = {f"{platform}_status": "published",
-                              f"{platform}_published_at": datetime.now().isoformat(),
-                              f"{platform}_error": None}
+                    update = {
+                        f"{platform}_status": "published",
+                        f"{platform}_published_at": _now_tz().isoformat(),
+                        f"{platform}_error": None,
+                    }
                     if platform == "fb":
                         update["fb_video_id"] = result.get("video_id")
                         update["fb_permalink"] = result.get("permalink")
@@ -450,7 +496,7 @@ def check_film_publishes():
                         update["yt_url"] = result.get("url")
                         link = result.get("url")
                     db.update_film(film["id"], update)
-                    logger.info(f"[films:{platform}] film {film['id']} PUBLISHED on '{account.get('name')}' → {link}")
+                    logger.info(f"[films:{platform}] film {film['id']} PUBLISHED on '{account.get('name')}' -> {link}")
                 else:
                     err = result.get("error", "Unknown error")
                     logger.error(f"[films:{platform}] film {film['id']} FAILED on '{account.get('name')}': {err}")
@@ -464,12 +510,21 @@ def check_film_publishes():
                     "response_data": result,
                     "error_message": result.get("error"),
                 })
+                logger.info(
+                    f"Film {film['id']} {platform} publish: "
+                    f"{'ok' if result.get('success') else result.get('error', 'failed')}"
+                )
 
             except Exception as e:
                 logger.error(f"Film {film['id']} publish error ({platform}): {e}")
                 db.update_film(film["id"], {f"{platform}_status": "failed", f"{platform}_error": str(e)})
-
-            logger.info(f"Film {film['id']} {platform} publish: {'ok' if result.get('success') else result.get('error', 'failed')}")
+                db.add_publish_log({
+                    "video_id": None,
+                    "account_id": account["id"],
+                    "platform": "youtube" if platform == "yt" else "facebook",
+                    "status": "failed",
+                    "error_message": str(e),
+                })
 
 
 def build_jobs():
@@ -491,6 +546,7 @@ def build_jobs():
         id="film_publisher",
         replace_existing=True,
         misfire_grace_time=120,
+        max_instances=1,
     )
     _active_jobs["film_publisher"] = {
         "account_id": None,
@@ -503,35 +559,36 @@ def build_jobs():
         if not account["active"]:
             continue
         schedule = db.get_schedule(account["id"])
-        if not schedule or not schedule["enabled"]:
+        if not schedule:
             continue
 
-        publish_times = schedule.get("publish_times", [])
-        if isinstance(publish_times, str):
-            publish_times = json.loads(publish_times)
+        if schedule.get("enabled"):
+            publish_times = schedule.get("publish_times", [])
+            if isinstance(publish_times, str):
+                publish_times = json.loads(publish_times)
 
-        for time_str in publish_times:
-            try:
-                hour, minute = time_str.split(":")
-                job_id = f"publish_{account['id']}_{time_str.replace(':', '')}"
-                scheduler.add_job(
-                    process_account_publish,
-                    CronTrigger(hour=int(hour), minute=int(minute), timezone=TIMEZONE),
-                    args=[account["id"]],
-                    id=job_id,
-                    replace_existing=True,
-                    misfire_grace_time=300,
-                )
-                _active_jobs[job_id] = {
-                    "account_id": account["id"],
-                    "account_name": account["name"],
-                    "time": time_str,
-                }
-                logger.info(f"Scheduled job {job_id}: account '{account['name']}' at {time_str}")
-            except Exception as e:
-                logger.error(f"Failed to schedule job for account {account['id']} at {time_str}: {e}")
+            for time_str in publish_times:
+                try:
+                    hour, minute = time_str.split(":")
+                    job_id = f"publish_{account['id']}_{time_str.replace(':', '')}"
+                    scheduler.add_job(
+                        process_account_publish,
+                        CronTrigger(hour=int(hour), minute=int(minute), timezone=TIMEZONE),
+                        args=[account["id"]],
+                        id=job_id,
+                        replace_existing=True,
+                        misfire_grace_time=300,
+                    )
+                    _active_jobs[job_id] = {
+                        "account_id": account["id"],
+                        "account_name": account["name"],
+                        "time": time_str,
+                    }
+                    logger.info(f"Scheduled job {job_id}: account '{account['name']}' at {time_str}")
+                except Exception as e:
+                    logger.error(f"Failed to schedule job for account {account['id']} at {time_str}: {e}")
 
-        # Story jobs (only for instagram_facebook accounts with story_enabled)
+        # Story jobs (independent of reel schedule enabled toggle)
         if account.get("type") == "instagram_facebook" and schedule.get("story_enabled"):
             story_times = schedule.get("story_times", [])
             if isinstance(story_times, str):
@@ -563,19 +620,19 @@ def get_active_jobs():
     jobs = []
     for job_id, info in _active_jobs.items():
         job = scheduler.get_job(job_id)
+        next_run = getattr(job, "next_run_time", None) if job else None
         jobs.append({
             "job_id": job_id,
             "account_id": info["account_id"],
             "account_name": info["account_name"],
             "time": info["time"],
-            "next_run": str(job.next_run_time) if job else None,
+            "next_run": str(next_run) if next_run else None,
         })
     return jobs
 
 
 def _run_batch_speedup():
     """Background thread: speed up all long archive videos for ig_fb accounts."""
-    import threading
     def _worker():
         accounts = db.get_accounts()
         for acc in accounts:

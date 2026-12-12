@@ -2,7 +2,8 @@
  * Social Media Manager - Dashboard Application
  */
 
-const API_BASE = '/social-admin-v2/api';
+const BASE_PATH = window.location.pathname.startsWith('/social-admin-v2') ? '/social-admin-v2' : '';
+const API_BASE = `${BASE_PATH}/api`;
 let TOKEN = '';
 let accounts = [];
 let currentAccountId = null;
@@ -41,13 +42,27 @@ async function api(method, path, body = null, isFormData = false) {
         showLogin();
         throw new Error('Unauthorized');
     }
-    const data = await resp.json();
-    if (!resp.ok) throw new Error(data.detail || 'API Error');
+    const rawText = await resp.text();
+    let data = {};
+    if (rawText) {
+        try {
+            data = JSON.parse(rawText);
+        } catch {
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${resp.statusText || 'API Error'}`);
+            throw new Error('Invalid JSON response');
+        }
+    }
+    if (!resp.ok) {
+        const detail = Array.isArray(data.detail)
+            ? data.detail.map(d => d.msg || JSON.stringify(d)).join('; ')
+            : (data.detail || data.error || `HTTP ${resp.status}`);
+        throw new Error(detail);
+    }
     return data;
 }
 
 function videoUrl(accountId, subdir, filename) {
-    return `${API_BASE}/video-file/${accountId}/${subdir}/${filename}?token=${TOKEN}`;
+    return `${API_BASE}/video-file/${accountId}/${subdir}/${encodeURIComponent(filename)}?token=${encodeURIComponent(TOKEN)}`;
 }
 
 // ── Toast ───────────────────────────────────────────────────────────
@@ -57,9 +72,31 @@ function toast(msg, type = 'info') {
     const el = document.createElement('div');
     el.className = `toast ${type}`;
     const icons = { success: '\u2713', error: '\u2717', info: '\u2139' };
-    el.innerHTML = `<span>${icons[type] || ''}</span><span>${msg}</span>`;
+    const iconSpan = document.createElement('span');
+    iconSpan.textContent = icons[type] || '';
+    const msgSpan = document.createElement('span');
+    msgSpan.textContent = String(msg ?? '');
+    el.appendChild(iconSpan);
+    el.appendChild(msgSpan);
     container.appendChild(el);
     setTimeout(() => el.remove(), 4000);
+}
+
+function toggleMobileSidebar() {
+    document.getElementById('sidebar')?.classList.toggle('open');
+}
+
+function closeMobileSidebar() {
+    document.getElementById('sidebar')?.classList.remove('open');
+}
+
+function doLogout() {
+    if (publishPollTimer) {
+        clearInterval(publishPollTimer);
+        publishPollTimer = null;
+    }
+    closeMobileSidebar();
+    showLogin();
 }
 
 // ── Login ───────────────────────────────────────────────────────────
@@ -87,7 +124,9 @@ async function doLogin() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ password }),
         });
-        const data = await resp.json();
+        const rawText = await resp.text();
+        let data = {};
+        try { data = rawText ? JSON.parse(rawText) : {}; } catch {}
         if (!resp.ok) {
             err.textContent = data.detail || 'Nieprawid\u0142owe has\u0142o';
             err.style.display = 'block';
@@ -134,9 +173,10 @@ function renderSidebar() {
     for (const acc of igFbAccounts) {
         const queueCount = acc.stats?.queued || 0;
         const hasToken = acc.fb_access_token === '***configured***';
-        const icon = acc.ig_profile_pic
-            ? `<img src="${acc.ig_profile_pic}" alt="">`
-            : acc.name.charAt(0).toUpperCase();
+        const pic = safeUrl(acc.ig_profile_pic);
+        const icon = pic
+            ? `<img src="${esc(pic)}" alt="">`
+            : esc((acc.name || '?').charAt(0).toUpperCase());
         const meta = acc.ig_username
             ? '@' + esc(acc.ig_username)
             : (hasToken ? 'Po\u0142\u0105czono' : '\u26a0 Brak tokena');
@@ -157,15 +197,16 @@ function renderSidebar() {
         <div class="sidebar-section-title">YouTube</div>`;
     for (const acc of ytAccounts) {
         const queueCount = acc.stats?.queued || 0;
-        const icon = acc.yt_channel_pic
-            ? `<img src="${acc.yt_channel_pic}" alt="">`
+        const pic = safeUrl(acc.yt_channel_pic);
+        const icon = pic
+            ? `<img src="${esc(pic)}" alt="">`
             : '\u25B6';
         html += `<div class="sidebar-item ${acc.id === currentAccountId ? 'active' : ''}"
                      onclick="selectAccount(${acc.id})">
             <div class="sidebar-item-icon">${icon}</div>
             <div class="sidebar-item-info">
                 <div class="sidebar-item-name">${esc(acc.name)}</div>
-                <div class="sidebar-item-meta">${acc.yt_channel_name || 'Nie po\u0142\u0105czono'}</div>
+                <div class="sidebar-item-meta">${esc(acc.yt_channel_name || 'Nie po\u0142\u0105czono')}</div>
             </div>
             ${queueCount > 0 ? `<span class="sidebar-item-badge">${queueCount}</span>` : ''}
         </div>`;
@@ -207,11 +248,15 @@ function renderNoAccount() {
 async function selectAccount(id) {
     currentAccountId = id;
     currentView = 'account';
+    closeMobileSidebar();
     renderSidebar();
     const acc = accounts.find(a => a.id === id);
     if (!acc) return;
 
     const isYT = acc.type === 'youtube';
+    if (isYT && currentTab === 'stories') {
+        currentTab = 'queue';
+    }
     await renderAccountView(acc, isYT);
     switchTab(currentTab);
 }
@@ -219,6 +264,7 @@ async function selectAccount(id) {
 async function selectFilms() {
     currentView = 'films';
     currentAccountId = null;
+    closeMobileSidebar();
     renderSidebar();
     await renderFilmsView();
 }
@@ -231,9 +277,11 @@ async function renderAccountView(acc, isYT) {
            <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.fb_followers)}</span><span class="account-stat-label">FB</span></div>
            <div class="account-stat"><span class="account-stat-value">${acc.ig_media_count || 0}</span><span class="account-stat-label">Post\u00f3w</span></div>`;
 
+    const ytPic = safeUrl(acc.yt_channel_pic);
+    const igPic = safeUrl(acc.ig_profile_pic);
     const avatar = isYT
-        ? (acc.yt_channel_pic ? `<img src="${acc.yt_channel_pic}">` : '\u25B6')
-        : (acc.ig_profile_pic ? `<img src="${acc.ig_profile_pic}">` : acc.name.charAt(0));
+        ? (ytPic ? `<img src="${esc(ytPic)}" alt="">` : '\u25B6')
+        : (igPic ? `<img src="${esc(igPic)}" alt="">` : esc((acc.name || '?').charAt(0)));
 
     const handle = isYT
         ? (acc.yt_channel_name || '')
@@ -334,26 +382,26 @@ function buildQueueCard(v, i, total, isYT, acc) {
         ? `<span class="platform-badge film-link" title="Powi\u0105zana z d\u0142ugim filmem (komentarz po publikacji FB)">\u{1F3AC} film${v.fb_comment_text ? ' \u2713' : ' \u2014 brak komentarza'}</span>`
         : '';
     const isSorted = queueSort !== 'position';
-    const displayPos = isSorted ? (v.queue_position ?? i + 1) : i + 1;
+    const displayPos = isSorted ? ((v.queue_position ?? i) + 1) : i + 1;
     return `<div class="video-card" draggable="${!isSorted}" data-id="${v.id}"
                 ondragstart="${!isSorted ? 'dragStart(event)' : ''}" ondragover="${!isSorted ? 'dragOver(event)' : ''}"
                 ondrop="${!isSorted ? 'drop(event)' : ''}" ondragend="${!isSorted ? 'dragEnd(event)' : ''}" ondragleave="${!isSorted ? 'dragLeave(event)' : ''}">
         <div class="video-position">
             <input type="number" class="pos-input" value="${displayPos}" min="1" max="${total}"
                    title="Wpisz numer pozycji"
-                   onkeydown="if(event.key==='Enter'){moveVideoToPos(${v.id},this.value,${total});this.blur()}"
-                   onblur="moveVideoToPos(${v.id},this.value,${total})"
+                   onkeydown="if(event.key==='Enter'){this.blur()}"
+                   onblur="if(this.value!==this.dataset.orig){this.dataset.orig=this.value;moveVideoToPos(${v.id},this.value,${total})}"
                    data-orig="${displayPos}">
         </div>
         <div class="video-thumbnail">
-            <video data-src="${thumb}#t=0.5" preload="none" muted
+            <video data-src="${esc(thumb)}#t=0.5" preload="none" muted
                    onclick="if(!this.src||this.src===location.href){this.src=this.dataset.src}this.paused?this.play():this.pause()"></video>
         </div>
         <div class="video-info">
             <div class="video-title">${esc(v.title || v.filename)}</div>
             <div class="video-caption-preview">${esc(caption).substring(0, 120)}</div>
             <div class="video-meta">
-                <span class="status-badge queued">${typeLabel}</span>
+                <span class="status-badge queued">${esc(typeLabel)}</span>
                 ${platformBadges}
                 ${filmBadge}
                 <span>${size}</span>
@@ -361,7 +409,7 @@ function buildQueueCard(v, i, total, isYT, acc) {
             </div>
         </div>
         <div class="video-actions">
-            <button class="btn btn-sm" onclick="window.open('${thumb}', '_blank')" title="Otw\u00f3rz wideo">\u25b6</button>
+            <button class="btn btn-sm" data-url="${esc(thumb)}" onclick="window.open(this.dataset.url, '_blank', 'noopener,noreferrer')" title="Otw\u00f3rz wideo">\u25b6</button>
             <button class="btn btn-sm" onclick="showEditVideoModal(${v.id})">Edytuj</button>
             <button class="btn btn-success btn-sm" onclick="publishNow(${v.id})">Publikuj</button>
             <button class="btn btn-sm btn-icon" onclick="moveVideo(${v.id}, 'up', ${currentAccountId})" ${isSorted || i === 0 ? 'disabled' : ''}>\u2191</button>
@@ -427,7 +475,7 @@ async function renderQueue(container) {
         </div>`;
         showMoreQueue();
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -462,14 +510,17 @@ let _publishedShown = 0;
 function buildPublishedCard(v) {
     const isFailed = v.status === 'failed';
     const platforms = [];
-    if (v.ig_permalink || v.ig_media_id) platforms.push(`<a href="${v.ig_permalink || '#'}" target="_blank" class="platform-badge ig">IG</a>`);
-    if (v.fb_permalink || v.fb_video_id) platforms.push(`<a href="${v.fb_permalink || '#'}" target="_blank" class="platform-badge fb">FB</a>`);
-    if (v.yt_url || v.yt_video_id) platforms.push(`<a href="${v.yt_url || '#'}" target="_blank" class="platform-badge yt">YT</a>`);
+    const igHref = safeUrl(v.ig_permalink);
+    const fbHref = safeUrl(v.fb_permalink);
+    const ytHref = safeUrl(v.yt_url);
+    if (igHref || v.ig_media_id) platforms.push(`<a href="${esc(igHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge ig">IG</a>`);
+    if (fbHref || v.fb_video_id) platforms.push(`<a href="${esc(fbHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge fb">FB</a>`);
+    if (ytHref || v.yt_video_id) platforms.push(`<a href="${esc(ytHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge yt">YT</a>`);
     const dateStr = v.published_at ? fmtDate(v.published_at) : fmtDate(v.created_at);
     const thumbSrc = videoUrl(v.account_id, isFailed ? 'queue' : 'archive', v.filename) + '#t=0.5';
     return `<div class="published-card" style="${isFailed ? 'border-color:var(--red-dim)' : ''}">
         <div class="video-thumbnail">
-            <video data-src="${thumbSrc}" preload="none" muted
+            <video data-src="${esc(thumbSrc)}" preload="none" muted
                    onclick="if(!this.src||this.src===location.href){this.src=this.dataset.src}this.paused?this.play():this.pause()"
                    onerror="this.style.display='none'"></video>
         </div>
@@ -561,7 +612,7 @@ async function renderPublished(container) {
         </div>`;
         showMorePublished();
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -637,7 +688,7 @@ async function renderStories(container) {
         html += '</div>';
         container.innerHTML = html;
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -764,7 +815,9 @@ async function doUpload() {
     try {
         const result = await api('POST', `/accounts/${currentAccountId}/videos/bulk-upload`, formData, true);
         const dupes = (result.results || []).filter(r => !r.ok && r.error && r.error.startsWith('Duplikat'));
+        const otherErrs = (result.results || []).filter(r => !r.ok && (!r.error || !r.error.startsWith('Duplikat')));
         if (dupes.length > 0) toast(`Pominięto ${dupes.length} duplikatów: ${dupes.map(d => d.filename).join(', ')}`, 'error');
+        if (otherErrs.length > 0) toast(`Błąd dla ${otherErrs.length} plików: ${otherErrs.map(d => `${d.filename} (${d.error || 'błąd'})`).join(', ')}`, 'error');
         if (result.uploaded > 0) toast(`Wgrano ${result.uploaded} plik\u00f3w`, 'success');
 
         // Update uploaded videos with metadata
@@ -828,12 +881,15 @@ function buildHourOptions(selected) {
 }
 
 function buildMinuteOptions(selected) {
-    let opts = '';
+    const mins = [];
     for (let m = 0; m < 60; m += 5) {
-        const val = String(m).padStart(2, '0');
-        opts += `<option value="${val}" ${val === selected ? 'selected' : ''}>${val}</option>`;
+        mins.push(String(m).padStart(2, '0'));
     }
-    return opts;
+    if (selected && /^\d{2}$/.test(selected) && !mins.includes(selected)) {
+        mins.push(selected);
+        mins.sort();
+    }
+    return mins.map(val => `<option value="${val}" ${val === selected ? 'selected' : ''}>${val}</option>`).join('');
 }
 
 async function renderSchedule(container) {
@@ -989,7 +1045,7 @@ async function renderSchedule(container) {
         container.innerHTML = html;
         updateSchedSummary();
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -1085,7 +1141,7 @@ async function saveSchedule() {
     // Check for duplicate times
     const unique = [...new Set(times)];
     if (unique.length !== times.length) {
-        toast('Usun\u0105\u0142e\u015b zduplikowane godziny', 'error');
+        toast('Usu\u0144 zduplikowane godziny', 'error');
         return;
     }
 
@@ -1141,17 +1197,21 @@ async function renderLogs(container) {
                     <th>Data</th><th>Platforma</th><th>Status</th><th>Szczeg\u00f3\u0142y</th>
                 </tr></thead><tbody>`;
         for (const log of logs) {
+            const pCls = log.platform === 'instagram' ? 'ig'
+                : log.platform === 'facebook' || log.platform === 'facebook_comment' ? 'fb'
+                : log.platform === 'ig_story' || log.platform === 'fb_story' ? 'story'
+                : 'yt';
             html += `<tr>
                 <td>${fmtDate(log.created_at)}</td>
-                <td><span class="platform-badge ${log.platform === 'instagram' ? 'ig' : log.platform === 'facebook' ? 'fb' : 'yt'}">${log.platform}</span></td>
-                <td><span class="status-badge ${log.status}">${log.status}</span></td>
+                <td><span class="platform-badge ${pCls}">${esc(log.platform)}</span></td>
+                <td><span class="status-badge ${esc(log.status)}">${esc(log.status)}</span></td>
                 <td>${esc(log.error_message || '-')}</td>
             </tr>`;
         }
         html += '</tbody></table></div>';
         container.innerHTML = html;
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -1239,7 +1299,7 @@ async function renderSettings(container) {
     html += `<div class="settings-section">
         <h3>Synchronizacja</h3>
         <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
-            Pobierz list\u0119 opublikowanych film\u00f3w z ${isYT ? 'YouTube' : 'Instagrama'} i zapisz w bazie danych.
+            Pobierz list\u0119 opublikowanych film\u00f3w z ${isYT ? 'YouTube' : 'Instagrama i Facebooka'} i zapisz w bazie danych.
         </p>
         <button class="btn" onclick="syncPublished(${acc.id})">Pobierz opublikowane filmy</button>
     </div>`;
@@ -1273,9 +1333,11 @@ function copyField(id) {
         toast('Skopiowano do schowka', 'success');
     }).catch(() => {
         // Fallback
+        const origType = el.type;
         el.type = 'text';
         el.select();
         document.execCommand('copy');
+        el.type = origType;
         toast('Skopiowano do schowka', 'success');
     });
 }
@@ -1494,6 +1556,7 @@ async function renderComments(container) {
             api('GET', '/ai-settings').catch(() => null),
         ]);
 
+        const hasAI = Boolean(aiSettings && aiSettings.provider);
         const unsent = (stats.no_reply || 0) + (stats.drafts || 0) + (stats.failed || 0);
         const filters = [
             { key: 'unsent', label: 'Do wysłania', count: unsent },
@@ -1510,7 +1573,7 @@ async function renderComments(container) {
         html += `<div class="comments-toolbar">
             <div class="comments-toolbar-row">
                 <button class="btn btn-success" onclick="fetchComments()">Pobierz komentarze</button>
-                <button class="btn" onclick="generateAllReplies()" ${!aiSettings ? 'disabled title="Skonfiguruj AI w ustawieniach"' : ''}>Generuj odpowiedzi AI</button>
+                <button class="btn" onclick="generateAllReplies()" ${!hasAI ? 'disabled title="Skonfiguruj AI w ustawieniach"' : ''}>Generuj odpowiedzi AI</button>
                 <button class="btn" onclick="sendAllReplies()" ${stats.drafts === 0 ? 'disabled' : ''}>Wyślij wszystkie (${stats.drafts})</button>
                 <button class="btn btn-sm" onclick="exportComments()">Eksport JSON</button>
                 <label class="btn btn-sm"><input type="file" accept=".json" onchange="importComments(event)" hidden>Import JSON</label>
@@ -1537,22 +1600,26 @@ async function renderComments(container) {
 
             const fixGroupUrl = (url, platform) => {
                 if (!url) return '';
-                if (url.startsWith('http')) return url;
-                if (platform === 'facebook') return 'https://www.facebook.com' + url;
-                if (platform === 'instagram') return 'https://www.instagram.com' + url;
-                return url;
+                if (/^https?:\/\//i.test(url)) return url;
+                if (url.startsWith('/')) {
+                    if (platform === 'facebook') return 'https://www.facebook.com' + url;
+                    if (platform === 'instagram') return 'https://www.instagram.com' + url;
+                }
+                return '';
             };
 
             for (const [vid, group] of Object.entries(byVideo)) {
                 const platBadge = group.platform === 'youtube' ? 'yt' : group.platform === 'instagram' ? 'ig' : 'fb';
                 const platLabel = group.platform === 'youtube' ? 'YT' : group.platform === 'instagram' ? 'IG' : 'FB';
-                const groupUrl = fixGroupUrl(group.url, group.platform);
+                const groupUrl = safeUrl(fixGroupUrl(group.url, group.platform));
                 html += `<div class="comment-group">
                     <div class="comment-video-header">
                         <span class="platform-badge ${platBadge}">${platLabel}</span>
-                        <a href="${esc(groupUrl)}" target="_blank" class="comment-video-title">${esc(group.title || 'Bez tytułu')}</a>
+                        ${groupUrl
+                            ? `<a href="${esc(groupUrl)}" target="_blank" rel="noopener noreferrer" class="comment-video-title">${esc(group.title || 'Bez tytułu')}</a>`
+                            : `<span class="comment-video-title">${esc(group.title || 'Bez tytułu')}</span>`}
                         <span class="comment-video-count">${group.comments.length} komentarzy</span>
-                        ${groupUrl ? `<a href="${esc(groupUrl)}" target="_blank" class="btn btn-sm comment-open-btn">Otworz</a>` : ''}
+                        ${groupUrl ? `<a href="${esc(groupUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm comment-open-btn">Otwórz</a>` : ''}
                     </div>`;
 
                 group.comments.forEach(c => {
@@ -1561,30 +1628,23 @@ async function renderComments(container) {
                     const statusLabel = {none: '', draft: 'Wersja robocza', edited: 'Edytowano', sending: 'Wysyłanie...', sent: 'Wysłano', failed: 'Błąd'}[c.reply_status] || '';
                     const date = c.comment_date ? new Date(c.comment_date).toLocaleDateString('pl-PL', {day:'numeric',month:'short',year:'numeric'}) : '';
 
-                    // Build direct comment/video links (ensure full URLs)
-                    const fixUrl = (url, platform) => {
-                        if (!url) return '';
-                        if (url.startsWith('http')) return url;
-                        if (platform === 'facebook') return 'https://www.facebook.com' + url;
-                        if (platform === 'instagram') return 'https://www.instagram.com' + url;
-                        return url;
-                    };
-                    const videoFullUrl = fixUrl(c.video_url, c.platform);
+                    const videoFullUrl = safeUrl(fixGroupUrl(c.video_url, c.platform));
                     let commentLink = '';
                     if (c.platform === 'youtube' && videoFullUrl && c.platform_comment_id) {
-                        commentLink = videoFullUrl + '&lc=' + c.platform_comment_id;
+                        commentLink = videoFullUrl + '&lc=' + encodeURIComponent(c.platform_comment_id);
                     } else if (c.platform === 'facebook' && c.platform_comment_id) {
-                        commentLink = 'https://www.facebook.com/' + c.platform_comment_id;
+                        commentLink = 'https://www.facebook.com/' + encodeURIComponent(c.platform_comment_id);
                     } else if (videoFullUrl) {
                         commentLink = videoFullUrl;
                     }
+                    const profileUrl = safeUrl(c.commenter_profile_url);
 
                     html += `<div class="comment-card" data-id="${c.id}">
                         <div class="comment-header">
-                            <strong class="comment-author">${c.commenter_profile_url ? `<a href="${esc(c.commenter_profile_url)}" target="_blank">${esc(c.commenter_name)}</a>` : esc(c.commenter_name)}</strong>
+                            <strong class="comment-author">${profileUrl ? `<a href="${esc(profileUrl)}" target="_blank" rel="noopener noreferrer">${esc(c.commenter_name)}</a>` : esc(c.commenter_name)}</strong>
                             <span class="comment-date">${date}</span>
                             ${c.like_count ? `<span class="comment-likes">${c.like_count}</span>` : ''}
-                            ${commentLink ? `<a href="${esc(commentLink)}" target="_blank" class="comment-direct-link" title="Zobacz komentarz na platformie">link</a>` : ''}
+                            ${commentLink ? `<a href="${esc(commentLink)}" target="_blank" rel="noopener noreferrer" class="comment-direct-link" title="Zobacz komentarz na platformie">link</a>` : ''}
                             ${c.has_owner_reply && c.reply_status === 'none' ? '<span class="comment-replied-ext">Odpowiedziano</span>' : ''}
                             ${statusLabel ? `<span class="reply-status-badge ${statusCls}">${statusLabel}</span>` : ''}
                         </div>
@@ -1593,8 +1653,8 @@ async function renderComments(container) {
                             <textarea class="comment-reply-input" id="reply-${c.id}" placeholder="Napisz odpowiedź...">${esc(c.reply_text || '')}</textarea>
                             <div class="comment-reply-actions">
                                 <button class="btn btn-sm" onclick="saveReply(${c.id})">Zapisz</button>
-                                <button class="btn btn-sm" onclick="generateSingleReply(${c.id})" ${!aiSettings ? 'disabled' : ''}>AI</button>
-                                <button class="btn btn-success btn-sm" onclick="sendSingleReply(${c.id})" ${!c.reply_text || c.reply_status === 'sent' ? 'disabled' : ''}>${c.reply_status === 'sent' ? 'Wysłano' : 'Wyślij'}</button>
+                                <button class="btn btn-sm" onclick="generateSingleReply(${c.id})" ${!hasAI ? 'disabled' : ''}>AI</button>
+                                <button class="btn btn-success btn-sm" id="send-reply-btn-${c.id}" onclick="sendSingleReply(${c.id})" ${!c.reply_text || c.reply_status === 'sent' ? 'disabled' : ''}>${c.reply_status === 'sent' ? 'Wysłano' : 'Wyślij'}</button>
                                 ${c.reply_error ? `<span class="reply-error" title="${esc(c.reply_error)}">Błąd</span>` : ''}
                             </div>
                         </div>
@@ -1608,7 +1668,7 @@ async function renderComments(container) {
         html += `</div>`;
         container.innerHTML = html;
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">Błąd: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">Błąd: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -1642,15 +1702,25 @@ async function saveReply(commentId) {
 }
 
 async function sendSingleReply(commentId) {
-    const text = document.getElementById(`reply-${commentId}`).value.trim();
+    const btn = document.getElementById(`send-reply-btn-${commentId}`);
+    if (btn) { btn.disabled = true; btn.textContent = 'Wysy\u0142anie...'; }
+    const text = document.getElementById(`reply-${commentId}`)?.value?.trim();
     if (text) await saveReply(commentId);
     try {
         await api('POST', `/comments/${commentId}/send`);
-        toast('Wysłano', 'success');
-        // Remove the card from view immediately
-        const card = document.querySelector(`.comment-card[data-id="${commentId}"]`);
-        if (card) card.remove();
-    } catch (e) { toast('Błąd: ' + e.message, 'error'); }
+        toast('Wys\u0142ano', 'success');
+        if (commentsFilter !== 'all' && commentsFilter !== 'sent') {
+            const card = document.querySelector(`.comment-card[data-id="${commentId}"]`);
+            const group = card?.closest('.comment-group');
+            if (card) card.remove();
+            if (group && !group.querySelector('.comment-card')) group.remove();
+        } else {
+            if (btn) btn.textContent = 'Wys\u0142ano';
+        }
+    } catch (e) {
+        if (btn) { btn.disabled = false; btn.textContent = 'Wy\u015blij'; }
+        toast('B\u0142\u0105d: ' + e.message, 'error');
+    }
 }
 
 async function generateSingleReply(commentId) {
@@ -1683,10 +1753,12 @@ async function exportComments() {
     try {
         const data = await api('GET', `/accounts/${currentAccountId}/comments/export?filter=${commentsFilter}`);
         const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const blobUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
+        a.href = blobUrl;
         a.download = `comments_${currentAccountId}_${new Date().toISOString().slice(0,10)}.json`;
         a.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
         toast(`Wyeksportowano ${data.count} komentarzy`, 'success');
     } catch (e) { toast('Błąd: ' + e.message, 'error'); }
 }
@@ -1720,10 +1792,12 @@ async function showAISettingsModal() {
         `<option value="${k}" ${currentTone.tone_preset === k ? 'selected' : ''}>${k.charAt(0).toUpperCase() + k.slice(1)}</option>`
     ).join('') + `<option value="custom" ${currentTone.tone_preset === 'custom' ? 'selected' : ''}>Niestandardowy</option>`;
 
+    document.getElementById('ai-settings-overlay')?.remove();
     const overlay = document.createElement('div');
-    overlay.className = 'modal-overlay';
+    overlay.id = 'ai-settings-overlay';
+    overlay.className = 'modal-overlay active';
     overlay.onclick = (e) => { if (e.target === overlay) overlay.remove(); };
-    overlay.innerHTML = `<div class="modal ai-settings-modal">
+    overlay.innerHTML = `<div class="modal ai-settings-modal" style="padding:20px">
         <h3>Ustawienia AI</h3>
         <div class="form-group">
             <label>Dostawca AI</label>
@@ -1746,8 +1820,8 @@ async function showAISettingsModal() {
         <div class="form-group">
             <textarea id="ai-custom-tone" placeholder="Opisz własny styl odpowiedzi..." style="display:${currentTone.tone_preset === 'custom' ? 'block' : 'none'}">${esc(currentTone.custom_tone || '')}</textarea>
         </div>
-        <div class="modal-actions">
-            <button class="btn" onclick="this.closest('.modal-overlay').remove()">Anuluj</button>
+        <div class="modal-actions" style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+            <button class="btn" onclick="document.getElementById('ai-settings-overlay')?.remove()">Anuluj</button>
             <button class="btn btn-success" onclick="saveAISettings()">Zapisz</button>
         </div>
     </div>`;
@@ -1755,6 +1829,7 @@ async function showAISettingsModal() {
 
     // Store models data globally for the modal
     window._aiModels = models;
+    window._aiExistingProvider = aiSettings.provider || '';
     updateModelList();
 
     function updateModelList() {
@@ -1762,7 +1837,7 @@ async function showAISettingsModal() {
         const sel = document.getElementById('ai-model');
         const provModels = window._aiModels[prov] || [];
         sel.innerHTML = provModels.map(m =>
-            `<option value="${m.id}" ${aiSettings.model_name === m.id ? 'selected' : ''}>${m.name}</option>`
+            `<option value="${esc(m.id)}" ${aiSettings.model_name === m.id ? 'selected' : ''}>${esc(m.name)}</option>`
         ).join('');
     }
     window.updateModelList = updateModelList;
@@ -1771,20 +1846,16 @@ async function showAISettingsModal() {
 async function saveAISettings() {
     try {
         const provider = document.getElementById('ai-provider').value;
-        const apiKey = document.getElementById('ai-api-key').value;
+        const apiKey = document.getElementById('ai-api-key').value.trim();
         const model = document.getElementById('ai-model').value;
         const tone = document.getElementById('ai-tone').value;
         const customTone = document.getElementById('ai-custom-tone').value;
 
-        // Save AI settings (only if key provided)
-        if (apiKey) {
-            await api('PUT', '/ai-settings', { provider, api_key: apiKey, model_name: model });
-        } else if (model) {
-            // Try to save just the model change - need existing key
-            const existing = await api('GET', '/ai-settings');
-            if (existing.provider) {
-                // Can't change without key if not set
-            }
+        // Save AI settings (API key optional when switching model on an already configured provider)
+        if (apiKey || (model && window._aiExistingProvider === provider)) {
+            const payload = { provider, model_name: model };
+            if (apiKey) payload.api_key = apiKey;
+            await api('PUT', '/ai-settings', payload);
         }
 
         // Save tone for current account
@@ -1792,9 +1863,12 @@ async function saveAISettings() {
             tone_preset: tone, custom_tone: customTone,
         });
 
-        document.querySelector('.modal-overlay')?.remove();
+        document.getElementById('ai-settings-overlay')?.remove();
         toast('Ustawienia AI zapisane', 'success');
-    } catch (e) { toast('Błąd: ' + e.message, 'error'); }
+        if (currentTab === 'comments') {
+            switchTab('comments');
+        }
+    } catch (e) { toast('B\u0142\u0105d: ' + e.message, 'error'); }
 }
 
 // ── Drag & Drop Reorder ─────────────────────────────────────────────
@@ -1864,7 +1938,7 @@ function closeModal() {
 function showConfirmModal(message, onConfirm) {
     showModal('Potwierd\u017a', `
         <div class="confirm-dialog">
-            <p>${message}</p>
+            <p>${esc(message)}</p>
             <div class="btn-row">
                 <button class="btn" onclick="closeModal()">Anuluj</button>
                 <button class="btn btn-danger" id="confirm-btn">Tak, usu\u0144</button>
@@ -1887,6 +1961,12 @@ async function showEditVideoModal(videoId) {
         </div>`;
 
         if (isYT) {
+            const parsedTags = (() => {
+                try {
+                    const p = JSON.parse(video.yt_tags || '[]');
+                    return Array.isArray(p) ? p.join(', ') : '';
+                } catch { return ''; }
+            })();
             body += `<div class="form-group">
                 <label>Tytu\u0142 YouTube</label>
                 <input type="text" id="edit-yt-title" value="${esc(video.yt_title || '')}">
@@ -1897,7 +1977,7 @@ async function showEditVideoModal(videoId) {
             </div>
             <div class="form-group">
                 <label>Tagi</label>
-                <input type="text" id="edit-yt-tags" value="${esc((JSON.parse(video.yt_tags || '[]')).join(', '))}">
+                <input type="text" id="edit-yt-tags" value="${esc(parsedTags)}">
             </div>
             <div class="form-group">
                 <label>Prywatno\u015b\u0107</label>
@@ -1926,11 +2006,15 @@ async function showEditVideoModal(videoId) {
                         <input type="checkbox" id="edit-target-fb" ${video.target_fb !== 0 ? 'checked' : ''}>
                         Facebook
                     </label>
-                    <label class="platform-toggle">
-                        <input type="checkbox" id="edit-is-trial" ${video.is_trial === 1 ? 'checked' : ''}>
-                        Rolka pr\u00f3bna
-                    </label>
                 </div>
+            </div>
+            <div class="form-group">
+                <label>Rolka pr\u00f3bna (Trial Reel)</label>
+                <select id="edit-is-trial">
+                    <option value="" ${video.is_trial === null || video.is_trial === undefined ? 'selected' : ''}>Domy\u015blne konta (${acc?.ig_trial_reels ? 'pr\u00f3bna' : 'zwyk\u0142a'})</option>
+                    <option value="1" ${video.is_trial === 1 ? 'selected' : ''}>Tak (rolka pr\u00f3bna)</option>
+                    <option value="0" ${video.is_trial === 0 ? 'selected' : ''}>Nie (zwyk\u0142a rolka)</option>
+                </select>
             </div>
             <div class="form-group">
                 <label>Opis Instagram (caption)</label>
@@ -2031,7 +2115,9 @@ async function saveVideoEdit(videoId) {
     const fbTitle = document.getElementById('edit-fb-title');
     if (fbTitle) data.fb_title = fbTitle.value;
     const isTrial = document.getElementById('edit-is-trial');
-    if (isTrial) data.is_trial = isTrial.checked;
+    if (isTrial) {
+        data.is_trial = isTrial.value === '' ? null : isTrial.value === '1';
+    }
 
     const sourceFilm = document.getElementById('edit-source-film');
     if (sourceFilm) data.source_film_id = sourceFilm.value ? parseInt(sourceFilm.value) : null;
@@ -2210,6 +2296,15 @@ function esc(str) {
     return div.innerHTML;
 }
 
+function safeUrl(url) {
+    if (!url || typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/')) {
+        return trimmed;
+    }
+    return '';
+}
+
 function fmtNum(n) {
     if (!n) return '0';
     if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
@@ -2272,9 +2367,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.target === e.currentTarget) closeModal();
     });
 
-    // ESC to close modal
+    // ESC to close modal (including AI settings overlay)
     document.addEventListener('keydown', e => {
-        if (e.key === 'Escape') closeModal();
+        if (e.key === 'Escape') {
+            document.getElementById('ai-settings-overlay')?.remove();
+            closeModal();
+        }
     });
 
     // Login on Enter
@@ -2291,7 +2389,7 @@ let _filmsData = [];
 let _filmsShown = 0;
 
 function filmFileUrl(filmId, filename) {
-    return `${API_BASE}/film-file/${filmId}/${filename}?token=${TOKEN}`;
+    return `${API_BASE}/film-file/${filmId}/${encodeURIComponent(filename)}?token=${encodeURIComponent(TOKEN)}`;
 }
 
 async function renderFilmsView() {
@@ -2337,15 +2435,24 @@ async function renderFilmUpload(container, igFbAccounts, ytAccounts) {
 
     let schedInfo = '';
     try {
-        const sched = await api('GET', '/films/schedule');
+        const [sched, fbScheds] = await Promise.all([
+            api('GET', '/films/schedule'),
+            api('GET', '/films/schedule/fb').catch(() => []),
+        ]);
         const parts = [];
-        if (sched.fb_enabled && sched.fb_account_id) {
+        for (const s of fbScheds) {
+            if (s.enabled) {
+                const accName = s.account_name || igFbAccounts.find(a => a.id === s.account_id)?.name || '?';
+                parts.push(`FB (${esc(accName)}) o ${esc(s.publish_time)}`);
+            }
+        }
+        if (parts.length === 0 && sched.fb_enabled && sched.fb_account_id) {
             const accName = igFbAccounts.find(a => a.id === sched.fb_account_id)?.name || '?';
-            parts.push(`FB: ${accName} o ${sched.fb_publish_time}`);
+            parts.push(`FB (${esc(accName)}) o ${esc(sched.fb_publish_time)}`);
         }
         if (sched.yt_enabled && sched.yt_account_id) {
             const accName = ytAccounts.find(a => a.id === sched.yt_account_id)?.name || '?';
-            parts.push(`YT: ${accName} o ${sched.yt_publish_time}`);
+            parts.push(`YT (${esc(accName)}) o ${esc(sched.yt_publish_time)}`);
         }
         if (parts.length > 0) {
             schedInfo = `<div class="schedule-hint" style="margin-bottom:16px;padding:10px;background:var(--surface-2);border-radius:var(--radius)">
@@ -2432,12 +2539,19 @@ async function renderFilmUpload(container, igFbAccounts, ytAccounts) {
     </div>`;
 
     // Thumbnail preview
+    let _thumbPreviewUrl = null;
     document.getElementById('film-thumbnail').addEventListener('change', e => {
+        if (_thumbPreviewUrl) {
+            URL.revokeObjectURL(_thumbPreviewUrl);
+            _thumbPreviewUrl = null;
+        }
         const file = e.target.files[0];
+        const preview = document.getElementById('film-thumb-preview');
         if (file) {
-            const url = URL.createObjectURL(file);
-            document.getElementById('film-thumb-preview').innerHTML =
-                `<img src="${url}" style="max-width:200px;max-height:120px;border-radius:var(--radius)">`;
+            _thumbPreviewUrl = URL.createObjectURL(file);
+            preview.innerHTML = `<img src="${_thumbPreviewUrl}" style="max-width:200px;max-height:120px;border-radius:var(--radius)" alt="">`;
+        } else {
+            preview.innerHTML = '';
         }
     });
 }
@@ -2559,7 +2673,7 @@ async function renderFilmSchedule(container, fbAccounts, ytAccounts) {
             <button class="btn btn-primary" onclick="saveFilmSchedule()">Zapisz harmonogram film\u00f3w</button>
         </div>`;
     } catch (e) {
-        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${e.message}</p></div>`;
+        container.innerHTML = `<div class="tab-content active"><p style="color:var(--red)">B\u0142\u0105d: ${esc(e.message)}</p></div>`;
     }
 }
 
@@ -2660,8 +2774,8 @@ function buildFilmCard(f) {
     return `<div class="film-card">
         <div class="film-thumbnail">
             ${hasThumb
-                ? `<img data-src="${thumbUrl}" alt="" class="lazy-thumb" style="width:100%;height:100%;object-fit:cover">`
-                : `<video data-src="${thumbUrl}" preload="none" muted style="width:100%;height:100%;object-fit:cover"></video>`}
+                ? `<img data-src="${esc(thumbUrl)}" alt="" class="lazy-thumb" style="width:100%;height:100%;object-fit:cover">`
+                : `<video data-src="${esc(thumbUrl)}" preload="none" muted style="width:100%;height:100%;object-fit:cover"></video>`}
             ${dur ? `<span class="film-duration">${dur}</span>` : ''}
         </div>
         <div class="video-info" style="flex:1">
@@ -2812,7 +2926,7 @@ async function showEditFilmModal(filmId) {
             </div>
             <div class="form-group" style="flex:1">
                 <label>Data publikacji FB</label>
-                <input type="datetime-local" id="ef-fb-date" value="${film.fb_publish_date ? film.fb_publish_date.substring(0,16) : ''}">
+                <input type="datetime-local" id="ef-fb-date" value="${film.fb_publish_date ? esc(film.fb_publish_date.substring(0, 16).replace(' ', 'T')) : ''}">
             </div>
         </div>
         <div class="form-row">
@@ -2825,7 +2939,7 @@ async function showEditFilmModal(filmId) {
             </div>
             <div class="form-group" style="flex:1">
                 <label>Data publikacji YT</label>
-                <input type="datetime-local" id="ef-yt-date" value="${film.yt_publish_date ? film.yt_publish_date.substring(0,16) : ''}">
+                <input type="datetime-local" id="ef-yt-date" value="${film.yt_publish_date ? esc(film.yt_publish_date.substring(0, 16).replace(' ', 'T')) : ''}">
             </div>
         </div>
         <div class="form-row">
@@ -2869,8 +2983,8 @@ async function showEditFilmModal(filmId) {
                 <div style="flex:1"><label style="font-size:12px">Napisy SRT</label><input type="file" id="ef-subtitle" accept=".srt,.vtt"></div>
             </div>
             <div style="font-size:11px;color:var(--text-dim);margin-top:4px">
-                ${film.thumbnail_filename ? 'Miniaturka: ' + film.thumbnail_filename : 'Brak miniaturki'}
-                \u2022 ${film.subtitle_filename ? 'Napisy: ' + film.subtitle_filename : 'Brak napis\u00f3w'}
+                ${film.thumbnail_filename ? 'Miniaturka: ' + esc(film.thumbnail_filename) : 'Brak miniaturki'}
+                \u2022 ${film.subtitle_filename ? 'Napisy: ' + esc(film.subtitle_filename) : 'Brak napis\u00f3w'}
             </div>
         </div>`;
 
