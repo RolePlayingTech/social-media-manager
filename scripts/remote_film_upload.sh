@@ -71,11 +71,29 @@ fi
 VIDEO_FILE=""
 PASS_ARGS=()
 
-# First pass: find the video file
-for arg in "$@"; do
-    if [ -z "$VIDEO_FILE" ] && [[ ! "$arg" == --* ]] && [ -f "$arg" ]; then
-        VIDEO_FILE="$arg"
-    fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fb|--fb-date|--yt|--yt-date|--title|--category|--privacy|--tags)
+            if [ $# -lt 2 ]; then
+                echo -e "${RED}Opcja $1 wymaga wartości${NC}"
+                exit 1
+            fi
+            PASS_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        -*)
+            PASS_ARGS+=("$1")
+            shift
+            ;;
+        *)
+            if [ -z "$VIDEO_FILE" ]; then
+                VIDEO_FILE="$1"
+            else
+                PASS_ARGS+=("$1")
+            fi
+            shift
+            ;;
+    esac
 done
 
 if [ -z "$VIDEO_FILE" ]; then
@@ -114,7 +132,7 @@ done
 # ── Header ───────────────────────────────────────────────────────────
 
 FILE_SIZE=$(stat -c%s "$VIDEO_FILE" 2>/dev/null || stat -f%z "$VIDEO_FILE" 2>/dev/null || echo "?")
-FILE_SIZE_MB=$(python3 -c "print(f'{${FILE_SIZE}/1024/1024:.1f}')" 2>/dev/null || echo "?")
+FILE_SIZE_MB=$(python3 -c "import sys; print(f'{int(sys.argv[1])/1024/1024:.1f}')" "$FILE_SIZE" 2>/dev/null || echo "?")
 
 echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}"
 echo -e "${BLUE}  Remote Film Upload → ${SERVER}${NC}"
@@ -127,10 +145,22 @@ done
 echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}"
 echo ""
 
-# ── Step 1: Create temp dir on server ────────────────────────────────
+# ── Step 1: Create temp dir on server (always clean up on exit) ──────
+
+REMOTE_TMP_CREATED=false
+cleanup_remote() {
+    if [ "$REMOTE_TMP_CREATED" = "true" ]; then
+        echo ""
+        echo -ne "Czyszczenie plików tymczasowych... "
+        ssh "$SERVER" "rm -rf $(printf '%q' "$REMOTE_TMP")" 2>/dev/null || true
+        echo -e "${GREEN}OK${NC}"
+    fi
+}
+trap cleanup_remote EXIT
 
 echo -e "${GREEN}[1/3]${NC} Tworzenie katalogu tymczasowego na serwerze..."
-ssh "$SERVER" "mkdir -p ${REMOTE_TMP}"
+ssh "$SERVER" "mkdir -p $(printf '%q' "$REMOTE_TMP")"
+REMOTE_TMP_CREATED=true
 
 # ── Step 2: Copy files via SCP ───────────────────────────────────────
 
@@ -146,37 +176,14 @@ done
 echo -e "${GREEN}[3/3]${NC} Uruchamianie uploadu na serwerze..."
 echo ""
 
-# Build remote command: forward all CLI options + point to remote video file
-REMOTE_ARGS=("${REMOTE_BASE}/scripts/film_upload.sh" "${REMOTE_TMP}/${BASENAME}")
+REMOTE_ARGS=("${REMOTE_BASE}/scripts/film_upload.sh" "${REMOTE_TMP}/${BASENAME}" "${PASS_ARGS[@]}")
 
-# Forward all original args except the video file
-SKIP_NEXT=false
-for arg in "$@"; do
-    if $SKIP_NEXT; then
-        SKIP_NEXT=false
-        continue
-    fi
-    # Skip the video file argument
-    if [ "$arg" = "$VIDEO_FILE" ]; then
-        continue
-    fi
-    REMOTE_ARGS+=("$arg")
-done
-
-# Quote args for SSH
 QUOTED_CMD=""
 for arg in "${REMOTE_ARGS[@]}"; do
     QUOTED_CMD+="$(printf ' %q' "$arg")"
 done
 
-ssh "$SERVER" "$QUOTED_CMD"
-EXIT_CODE=$?
-
-# ── Cleanup ──────────────────────────────────────────────────────────
-
-echo ""
-echo -ne "Czyszczenie plików tymczasowych... "
-ssh "$SERVER" "rm -rf ${REMOTE_TMP}"
-echo -e "${GREEN}OK${NC}"
+EXIT_CODE=0
+ssh "$SERVER" "$QUOTED_CMD" || EXIT_CODE=$?
 
 exit $EXIT_CODE

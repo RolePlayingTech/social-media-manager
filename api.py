@@ -1,46 +1,58 @@
 """
 Social Media Manager - API
-FastAPI backend for managing social media accounts, videos, and publishing.
+FastAPI backend for managing social media accounts, videos, films, comments, and publishing.
 """
 
-import os
-import sys
 import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import threading
 import time
 import uuid
-import shutil
-import logging
-import secrets
-import threading
-from datetime import datetime
-from typing import Optional
-
-# Load .env file if present (for local dev; systemd uses EnvironmentFile)
-from pathlib import Path
-_env_path = Path(__file__).parent / ".env"
-if _env_path.exists():
-    for line in _env_path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip())
-
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Literal, Optional
 from urllib.parse import urlencode
-
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Depends, Query, Request
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-
-from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
+import httpx
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+
+import ai_client
 import database as db
 import publisher
 import scheduler as sched
-import ai_client
+
+# ── Load .env ────────────────────────────────────────────────────────
+
+def _load_dotenv() -> None:
+    """Load .env file if present (for local dev; systemd uses EnvironmentFile)."""
+    env_path = Path(__file__).parent / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        key = k.strip()
+        val = v.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            os.environ.setdefault(key, val)
+
+
+_load_dotenv()
 
 # ── Logging ──────────────────────────────────────────────────────────
 
@@ -49,12 +61,15 @@ logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     handlers=[
         logging.StreamHandler(),
-        logging.FileHandler(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.log")),
+        logging.FileHandler(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.log"),
+            encoding="utf-8",
+        ),
     ],
 )
 logger = logging.getLogger("api")
 
-# Suppress httpx request logging (leaks tokens in URLs)
+# Suppress httpx request logging (prevents leaking tokens in URLs)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
@@ -62,17 +77,153 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
-API_TOKEN = os.environ["SMM_API_TOKEN"]
-DASHBOARD_PASSWORD = os.environ["SMM_PASSWORD"]
-MAX_UPLOAD_SIZE = 500 * 1024 * 1024  # 500MB
-MAX_FILM_UPLOAD_SIZE = 5 * 1024 * 1024 * 1024  # 5GB for films
 FILMS_DIR = os.path.join(UPLOAD_DIR, "films")
-CORS_ORIGINS = os.environ.get("SMM_CORS_ORIGINS", "http://localhost:3000").split(",")
-TIMEZONE = os.environ.get("SMM_TIMEZONE", "Europe/Warsaw")
 
-# Track background jobs in-memory
+API_TOKEN = os.environ.get("SMM_API_TOKEN", "").strip()
+DASHBOARD_PASSWORD = os.environ.get("SMM_PASSWORD", "").strip()
+if not API_TOKEN or not DASHBOARD_PASSWORD:
+    raise RuntimeError(
+        "SMM_API_TOKEN and SMM_PASSWORD environment variables must be set and non-empty "
+        "(copy .env.example to .env and fill in strong secrets)."
+    )
+
+MAX_UPLOAD_SIZE = 500 * 1024 * 1024  # 500 MB
+MAX_FILM_UPLOAD_SIZE = 5 * 1024 * 1024 * 1024  # 5 GB
+MAX_THUMBNAIL_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_SUBTITLE_SIZE = 5 * 1024 * 1024  # 5 MB
+
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get("SMM_CORS_ORIGINS", "http://localhost:3000").split(",")
+    if origin.strip()
+]
+TIMEZONE = os.environ.get("SMM_TIMEZONE", "Europe/Warsaw")
+if sched.TIMEZONE != TIMEZONE:
+    sched.TIMEZONE = TIMEZONE
+    sched.scheduler.configure(timezone=TIMEZONE)
+
+YT_REDIRECT_URI = os.environ.get("SMM_YT_REDIRECT_URI", "http://localhost:8902/api/youtube/oauth/callback")
+_default_dashboard = "/social-admin-v2/" if "/social-admin-v2/" in YT_REDIRECT_URI else "/"
+DASHBOARD_URL = os.environ.get("SMM_DASHBOARD_URL", _default_dashboard)
+
+VALID_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+VALID_THUMB_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+VALID_SUBTITLE_EXTS = (".srt", ".vtt")
+VALID_VIDEO_TYPES = ("reel", "story", "short", "video")
+
+MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".avi": "video/x-msvideo",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".srt": "application/x-subrip",
+    ".vtt": "text/vtt",
+}
+
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+# Track background jobs in-memory (bounded + thread-safe)
+_jobs_lock = threading.Lock()
 publish_jobs: dict = {}
-background_jobs: dict = {}  # For comment fetching, AI generation
+background_jobs: dict = {}
+
+# Brute-force protection for /api/login
+_login_lock = threading.Lock()
+_login_failures: dict[str, list[float]] = {}
+LOGIN_MAX_ATTEMPTS = 10
+LOGIN_WINDOW_SECONDS = 300
+LOGIN_MAX_TRACKED_IPS = 1000
+
+
+def _prune_jobs(store: dict, max_size: int = 50, keep: int = 20) -> None:
+    if len(store) > max_size:
+        for old_key in list(store.keys())[:-keep]:
+            store.pop(old_key, None)
+
+
+def _mask_account_secrets(account: dict | None) -> dict | None:
+    if not account:
+        return account
+    masked = dict(account)
+    for key in ("fb_access_token", "yt_client_secret", "yt_refresh_token"):
+        if masked.get(key):
+            masked[key] = "***configured***"
+    return masked
+
+
+def _safe_join_within(base_dir: str, *parts: str) -> str:
+    """Join path segments under base_dir and reject any path traversal or sibling-prefix escape."""
+    real_base = os.path.realpath(base_dir)
+    candidate = os.path.join(real_base, *parts)
+    real_target = os.path.realpath(candidate)
+    try:
+        common = os.path.commonpath([real_base, real_target])
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid path") from exc
+    if common != real_base or real_target == real_base:
+        raise HTTPException(400, "Invalid path")
+    return real_target
+
+
+def _sanitize_filename(raw_name: Optional[str], default_ext: str = ".mp4") -> str:
+    leaf = os.path.basename(raw_name or "")
+    cleaned = "".join(c for c in leaf if c.isalnum() or c in "._-").strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return f"video_{uuid.uuid4().hex[:8]}{default_ext}"
+    if "." not in cleaned:
+        return f"{cleaned}{default_ext}"
+    return cleaned
+
+
+async def _save_upload_stream(upload: UploadFile, dest_path: str, max_bytes: int, label: str = "File") -> int:
+    """Stream an UploadFile to disk in 1 MB chunks, enforcing max_bytes without loading into RAM."""
+    total_size = 0
+    oversize = False
+    try:
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = await upload.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_size += len(chunk)
+                if total_size > max_bytes:
+                    oversize = True
+                    break
+                f.write(chunk)
+    except Exception:
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+        raise
+
+    if oversize:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        limit_mb = max_bytes // (1024 * 1024)
+        raise HTTPException(413, f"{label} too large. Max: {limit_mb}MB")
+
+    if total_size == 0:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        raise HTTPException(400, f"{label} is empty")
+
+    return total_size
+
+
+def _safe_json_resp(resp: httpx.Response) -> dict:
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {"data": data}
+    except ValueError:
+        return {"error": {"message": f"HTTP {resp.status_code} non-JSON response: {(resp.text or '')[:200]}"}}
+
 
 # ── Lifespan ─────────────────────────────────────────────────────────
 
@@ -82,11 +233,9 @@ async def lifespan(app):
     seed_accounts()
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     os.makedirs(FILMS_DIR, exist_ok=True)
-    # Recover videos stuck in "publishing" after crash/restart
-    with db.get_db() as conn:
-        stuck = conn.execute("UPDATE videos SET status = 'queued' WHERE status = 'publishing'").rowcount
-        if stuck:
-            logger.warning(f"Recovered {stuck} videos stuck in 'publishing' status")
+    recovered = db.recover_stuck_publishing()
+    if any(recovered.values()):
+        logger.warning(f"Recovered stuck records after restart: {recovered}")
     sched.start()
     logger.info("Social Media Manager API started")
     yield
@@ -115,9 +264,10 @@ def seed_accounts():
     logger.info("Seeded default accounts. Configure tokens via dashboard settings.")
     sched.reload()
 
+
 # ── App ──────────────────────────────────────────────────────────────
 
-app = FastAPI(title="Social Media Manager", version="2.0", lifespan=lifespan)
+app = FastAPI(title="Social Media Manager", version="2.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -135,11 +285,31 @@ async def verify_token(request: Request):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
+def _verify_media_token(request: Request) -> None:
+    token = request.query_params.get("token", "")
+    auth = request.headers.get("Authorization", "")
+    auth_token = auth[7:] if auth.startswith("Bearer ") else ""
+    valid_query = bool(token) and secrets.compare_digest(token, API_TOKEN)
+    valid_header = bool(auth_token) and secrets.compare_digest(auth_token, API_TOKEN)
+    if not (valid_query or valid_header):
+        raise HTTPException(401, "Unauthorized")
+
+
+def _client_ip(request: Request) -> str:
+    real_ip = request.headers.get("X-Real-IP", "").strip()
+    if real_ip:
+        return real_ip
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 # ── Health & Login ───────────────────────────────────────────────────
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.0", "time": datetime.now().isoformat()}
+    return {"status": "ok", "version": "2.1", "time": datetime.now(ZoneInfo(TIMEZONE)).isoformat()}
 
 
 class LoginRequest(BaseModel):
@@ -147,25 +317,59 @@ class LoginRequest(BaseModel):
 
 
 @app.post("/api/login")
-async def login(data: LoginRequest):
-    """Authenticate with dashboard password, receive API token."""
+async def login(data: LoginRequest, request: Request):
+    """Authenticate with dashboard password, receive API token (rate-limited per IP)."""
+    ip = _client_ip(request)
+    now = time.monotonic()
+
+    with _login_lock:
+        if len(_login_failures) > LOGIN_MAX_TRACKED_IPS:
+            cutoff = now - LOGIN_WINDOW_SECONDS
+            stale = [k for k, ts in _login_failures.items() if not ts or ts[-1] < cutoff]
+            for k in stale:
+                del _login_failures[k]
+
+        attempts = [t for t in _login_failures.get(ip, []) if now - t < LOGIN_WINDOW_SECONDS]
+        if len(attempts) >= LOGIN_MAX_ATTEMPTS:
+            retry_after = max(1, int(LOGIN_WINDOW_SECONDS - (now - attempts[0])))
+            raise HTTPException(
+                status_code=429,
+                detail="Zbyt wiele nieudanych prób logowania. Spróbuj ponownie za kilka minut.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
     if not secrets.compare_digest(data.password, DASHBOARD_PASSWORD):
+        with _login_lock:
+            attempts = [t for t in _login_failures.get(ip, []) if now - t < LOGIN_WINDOW_SECONDS]
+            attempts.append(now)
+            _login_failures[ip] = attempts
         raise HTTPException(401, "Nieprawidłowe hasło")
+
+    with _login_lock:
+        _login_failures.pop(ip, None)
+
     return {"token": API_TOKEN}
 
 
 # ── Pydantic Models ─────────────────────────────────────────────────
 
+def _validate_hhmm_value(value: str) -> str:
+    if not HHMM_RE.match(value or ""):
+        raise ValueError(f"Invalid HH:MM time format: {value!r}")
+    return value
+
+
 class AccountCreate(BaseModel):
-    name: str
-    type: str = "instagram_facebook"
+    name: str = Field(..., min_length=1, max_length=200)
+    type: Literal["instagram_facebook", "youtube"] = "instagram_facebook"
     fb_access_token: Optional[str] = None
     yt_client_id: Optional[str] = None
     yt_client_secret: Optional[str] = None
     yt_refresh_token: Optional[str] = None
 
+
 class AccountUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
     fb_access_token: Optional[str] = None
     fb_page_id: Optional[str] = None
     ig_user_id: Optional[str] = None
@@ -178,25 +382,32 @@ class AccountUpdate(BaseModel):
     yt_refresh_token: Optional[str] = None
     active: Optional[bool] = None
 
+
 class ScheduleUpdate(BaseModel):
     day_of_week: str = "*"
     publish_times: list[str] = ["09:00", "18:00"]
-    max_per_day: int = 2
+    max_per_day: int = Field(2, ge=0, le=50)
     enabled: bool = True
     story_enabled: bool = False
     story_times: list[str] = ["09:00"]
-    story_source: str = "archive"
-    story_queue_skip: int = 5
+    story_source: Literal["archive", "queue_skip"] = "archive"
+    story_queue_skip: int = Field(5, ge=0, le=500)
+
+    @field_validator("publish_times", "story_times")
+    @classmethod
+    def validate_times(cls, times: list[str]) -> list[str]:
+        return [_validate_hhmm_value(t) for t in times]
+
 
 class VideoUpdate(BaseModel):
     title: Optional[str] = None
     caption: Optional[str] = None
-    video_type: Optional[str] = None
+    video_type: Optional[Literal["reel", "story", "short", "video"]] = None
     yt_title: Optional[str] = None
     yt_description: Optional[str] = None
     yt_tags: Optional[list[str]] = None
     yt_category: Optional[str] = None
-    yt_privacy: Optional[str] = None
+    yt_privacy: Optional[Literal["public", "unlisted", "private"]] = None
     target_ig: Optional[bool] = None
     target_fb: Optional[bool] = None
     fb_title: Optional[str] = None
@@ -205,33 +416,83 @@ class VideoUpdate(BaseModel):
     fb_comment_text: Optional[str] = None
     yt_comment_text: Optional[str] = None
 
+
 class ReorderRequest(BaseModel):
     video_ids: list[int]
+
 
 class VideoCopyRequest(BaseModel):
     target_account_id: int
 
+
 class AISettingsUpdate(BaseModel):
-    provider: str
-    api_key: str
-    model_name: str
+    provider: Literal["anthropic", "openai", "google"]
+    api_key: Optional[str] = None
+    model_name: str = Field(..., min_length=1)
+
 
 class CommentToneUpdate(BaseModel):
     tone_preset: str = "friendly"
     custom_tone: str = ""
 
+
 class CommentReplyUpdate(BaseModel):
     reply_text: str
+
 
 class AIGenerateRequest(BaseModel):
     comment_ids: list[int] = []
 
+
 class BulkSendRequest(BaseModel):
     comment_ids: list[int] = []
 
-class CommentImportItem(BaseModel):
-    platform_comment_id: str
-    reply_text: str
+
+class FilmUpdate(BaseModel):
+    title: Optional[str] = None
+    fb_description: Optional[str] = None
+    yt_description: Optional[str] = None
+    yt_tags: Optional[list[str]] = None
+    yt_category: Optional[str] = None
+    yt_privacy: Optional[Literal["public", "unlisted", "private"]] = None
+    fb_account_id: Optional[int] = None
+    fb_publish_date: Optional[str] = None
+    fb_status: Optional[Literal["draft", "scheduled", "publishing", "published", "failed"]] = None
+    yt_account_id: Optional[int] = None
+    yt_publish_date: Optional[str] = None
+    yt_status: Optional[Literal["draft", "scheduled", "publishing", "published", "failed"]] = None
+    topic_prefixes: Optional[str] = None
+    fb_comment_template: Optional[str] = None
+
+
+class FilmScheduleUpdate(BaseModel):
+    fb_account_id: Optional[int] = None
+    fb_publish_time: str = "12:00"
+    fb_day_of_week: str = "*"
+    fb_enabled: bool = False
+    fb_start_date: Optional[str] = None
+    yt_account_id: Optional[int] = None
+    yt_publish_time: str = "18:00"
+    yt_day_of_week: str = "*"
+    yt_enabled: bool = False
+    yt_start_date: Optional[str] = None
+
+    @field_validator("fb_publish_time", "yt_publish_time")
+    @classmethod
+    def validate_time(cls, value: str) -> str:
+        return _validate_hhmm_value(value)
+
+
+class FilmScheduleFBUpdate(BaseModel):
+    publish_time: str = "12:00"
+    day_of_week: str = "*"
+    enabled: bool = False
+    start_date: Optional[str] = None
+
+    @field_validator("publish_time")
+    @classmethod
+    def validate_time(cls, value: str) -> str:
+        return _validate_hhmm_value(value)
 
 
 # ── Account Endpoints ───────────────────────────────────────────────
@@ -239,21 +500,19 @@ class CommentImportItem(BaseModel):
 @app.get("/api/accounts", dependencies=[Depends(verify_token)])
 async def list_accounts(type: Optional[str] = None):
     accounts = db.get_accounts(account_type=type)
+    masked = []
     for acc in accounts:
-        acc["stats"] = db.get_account_stats(acc["id"])
+        acc["stats"] = db.get_account_stats(acc["id"], TIMEZONE)
         acc["schedule"] = db.get_schedule(acc["id"])
-        # Don't send tokens to frontend
-        for key in ["fb_access_token", "yt_client_secret", "yt_refresh_token"]:
-            if key in acc and acc[key]:
-                acc[key] = "***configured***"
-    return accounts
+        masked.append(_mask_account_secrets(acc))
+    return masked
 
 
 @app.post("/api/accounts", dependencies=[Depends(verify_token)])
-async def create_account(data: AccountCreate):
+def create_account(data: AccountCreate):
     account_data = data.model_dump()
 
-    # Auto-fetch info from API
+    # Auto-fetch info from API (runs in FastAPI threadpool since this handler is sync `def`)
     if data.type == "instagram_facebook" and data.fb_access_token:
         info = publisher.fetch_ig_account_info(data.fb_access_token)
         account_data.update({k: v for k, v in info.items() if k != "error"})
@@ -268,13 +527,12 @@ async def create_account(data: AccountCreate):
 
     account = db.create_account(account_data)
 
-    # Create upload directories
     acc_dir = os.path.join(UPLOAD_DIR, str(account["id"]))
     os.makedirs(os.path.join(acc_dir, "queue"), exist_ok=True)
     os.makedirs(os.path.join(acc_dir, "archive"), exist_ok=True)
 
     sched.reload()
-    return account
+    return _mask_account_secrets(account)
 
 
 @app.get("/api/accounts/{account_id}", dependencies=[Depends(verify_token)])
@@ -282,12 +540,9 @@ async def get_account(account_id: int):
     account = db.get_account(account_id)
     if not account:
         raise HTTPException(404, "Account not found")
-    account["stats"] = db.get_account_stats(account_id)
+    account["stats"] = db.get_account_stats(account_id, TIMEZONE)
     account["schedule"] = db.get_schedule(account_id)
-    for key in ["fb_access_token", "yt_client_secret", "yt_refresh_token"]:
-        if key in account and account[key]:
-            account[key] = "***configured***"
-    return account
+    return _mask_account_secrets(account)
 
 
 @app.put("/api/accounts/{account_id}", dependencies=[Depends(verify_token)])
@@ -298,7 +553,7 @@ async def update_account(account_id: int, data: AccountUpdate):
     update_data = {k: v for k, v in data.model_dump().items() if v is not None}
     result = db.update_account(account_id, update_data)
     sched.reload()
-    return result
+    return _mask_account_secrets(result)
 
 
 @app.delete("/api/accounts/{account_id}", dependencies=[Depends(verify_token)])
@@ -307,7 +562,6 @@ async def delete_account(account_id: int):
     if not account:
         raise HTTPException(404, "Account not found")
     db.delete_account(account_id)
-    # Remove upload directory
     acc_dir = os.path.join(UPLOAD_DIR, str(account_id))
     if os.path.exists(acc_dir):
         shutil.rmtree(acc_dir)
@@ -334,7 +588,7 @@ async def get_account_tokens(account_id: int):
 
 
 @app.post("/api/accounts/{account_id}/refresh", dependencies=[Depends(verify_token)])
-async def refresh_account_info(account_id: int):
+def refresh_account_info(account_id: int):
     """Re-fetch account info from platform APIs."""
     account = db.get_account(account_id)
     if not account:
@@ -355,7 +609,7 @@ async def refresh_account_info(account_id: int):
 
     update_data = {k: v for k, v in info.items() if k != "error"}
     result = db.update_account(account_id, update_data)
-    return result
+    return _mask_account_secrets(result)
 
 
 # ── Schedule Endpoints ───────────────────────────────────────────────
@@ -387,32 +641,41 @@ def compute_estimated_dates(account_id: int) -> dict:
     if not schedule or not schedule.get("enabled") or not videos:
         return {}
 
-    tz = ZoneInfo(TIMEZONE)
-    now = datetime.now(tz)
+    max_per_day = schedule.get("max_per_day", 2)
+    if max_per_day <= 0:
+        return {}
 
     publish_times = schedule.get("publish_times", [])
     if isinstance(publish_times, str):
-        import json as _json
-        publish_times = _json.loads(publish_times)
-    publish_times = sorted(publish_times)
+        publish_times = db._parse_json_list(publish_times, [])
+    parsed_times = []
+    for t in sorted(publish_times):
+        if HHMM_RE.match(str(t)):
+            h, m = map(int, str(t).split(":"))
+            parsed_times.append((h, m))
+    if not parsed_times:
+        return {}
 
     dow = schedule.get("day_of_week", "*")
     all_days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-    allowed = set(all_days) if dow == "*" else set(d.strip().lower()[:3] for d in dow.split(","))
-    max_per_day = schedule.get("max_per_day", 2)
+    allowed = set(all_days) if dow == "*" else {d.strip().lower()[:3] for d in dow.split(",") if d.strip()}
+    if not allowed:
+        return {}
+
+    tz = ZoneInfo(TIMEZONE)
+    now = datetime.now(tz)
 
     slots = []
     current_date = now.date()
-    already_today = db.count_published_today(account_id)
+    already_today = db.count_published_today(account_id, TIMEZONE)
 
     for _ in range(365):
         day_name = current_date.strftime("%a").lower()[:3]
         if day_name in allowed:
             used = already_today if current_date == now.date() else 0
-            for t in publish_times:
+            for h, m in parsed_times:
                 if used >= max_per_day:
                     break
-                h, m = map(int, t.split(":"))
                 slot = datetime(current_date.year, current_date.month, current_date.day, h, m, tzinfo=tz)
                 if slot <= now:
                     continue
@@ -451,7 +714,8 @@ async def update_video(video_id: int, data: VideoUpdate):
     video = db.get_video(video_id)
     if not video:
         raise HTTPException(404, "Video not found")
-    update_data = {k: v for k, v in data.model_dump().items() if v is not None}
+    # exclude_unset preserves explicit nulls (e.g., clearing source_film_id or resetting is_trial)
+    update_data = data.model_dump(exclude_unset=True)
     return db.update_video(video_id, update_data)
 
 
@@ -460,14 +724,20 @@ async def delete_video(video_id: int):
     video = db.get_video(video_id)
     if not video:
         raise HTTPException(404, "Video not found")
-    # Delete files from both queue and archive
     for subdir in ("queue", "archive"):
-        video_path = os.path.join(UPLOAD_DIR, str(video["account_id"]), subdir, video["filename"])
-        if os.path.exists(video_path):
+        subdir_path = os.path.join(UPLOAD_DIR, str(video["account_id"]), subdir)
+        if not os.path.isdir(subdir_path):
+            continue
+        try:
+            video_path = _safe_join_within(subdir_path, os.path.basename(video["filename"]))
+        except HTTPException:
+            continue
+        if os.path.isfile(video_path):
             os.remove(video_path)
+        stem = os.path.splitext(video_path)[0]
         for ext in (".txt", ".srt"):
-            extra = video_path.rsplit(".", 1)[0] + ext
-            if os.path.exists(extra):
+            extra = stem + ext
+            if os.path.isfile(extra):
                 os.remove(extra)
     db.delete_video(video_id)
     return {"ok": True}
@@ -497,71 +767,60 @@ async def upload_video(
     if not account:
         raise HTTPException(404, "Account not found")
 
-    if not file.filename.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
+    if video_type not in VALID_VIDEO_TYPES:
+        raise HTTPException(400, f"Invalid video_type. Supported: {', '.join(VALID_VIDEO_TYPES)}")
+
+    orig_name = file.filename or ""
+    if not orig_name.lower().endswith(VALID_VIDEO_EXTS):
         raise HTTPException(400, "Invalid video format. Supported: mp4, mov, avi, mkv, webm")
 
     # Duplicate check: same original_filename already queued for this account
-    existing = db.find_queued_by_original_filename(account_id, file.filename)
+    existing = db.find_queued_by_original_filename(account_id, orig_name)
     if existing:
-        raise HTTPException(409, f"Duplicate: '{file.filename}' is already in the queue (id={existing['id']})")
+        raise HTTPException(409, f"Duplicate: '{orig_name}' is already in the queue (id={existing['id']})")
 
-    # Sanitize filename
-    safe_name = "".join(c for c in file.filename if c.isalnum() or c in "._-").strip()
-    if not safe_name:
-        safe_name = f"video_{uuid.uuid4().hex[:8]}.mp4"
+    safe_name = _sanitize_filename(orig_name)
 
-    # Ensure unique filename
     queue_dir = os.path.join(UPLOAD_DIR, str(account_id), "queue")
     os.makedirs(queue_dir, exist_ok=True)
-    dest_path = os.path.join(queue_dir, safe_name)
+    dest_path = _safe_join_within(queue_dir, safe_name)
     counter = 1
     base, ext = os.path.splitext(safe_name)
     while os.path.exists(dest_path):
         safe_name = f"{base}_{counter}{ext}"
-        dest_path = os.path.join(queue_dir, safe_name)
+        dest_path = _safe_join_within(queue_dir, safe_name)
         counter += 1
 
-    # Verify path is within upload dir
-    real_dest = os.path.realpath(dest_path)
-    if not real_dest.startswith(os.path.realpath(queue_dir)):
-        raise HTTPException(400, "Invalid filename")
-
-    # Write file
-    file_size = 0
-    with open(dest_path, "wb") as f:
-        while chunk := await file.read(1024 * 1024):
-            file_size += len(chunk)
-            if file_size > MAX_UPLOAD_SIZE:
-                os.remove(dest_path)
-                raise HTTPException(413, f"File too large. Max: {MAX_UPLOAD_SIZE // (1024*1024)}MB")
-            f.write(chunk)
+    file_size = await _save_upload_stream(file, dest_path, MAX_UPLOAD_SIZE, label="Video")
 
     # Save caption to .txt file
     if caption:
-        caption_path = dest_path.rsplit(".", 1)[0] + ".txt"
+        caption_path = os.path.splitext(dest_path)[0] + ".txt"
         with open(caption_path, "w", encoding="utf-8") as f:
             f.write(caption)
 
     # Save subtitle .srt file
     subtitle_filename = None
-    if subtitle and subtitle.filename and subtitle.filename.lower().endswith(".srt"):
+    if subtitle and subtitle.filename:
+        if not subtitle.filename.lower().endswith(".srt"):
+            raise HTTPException(400, "Invalid subtitle format. Supported: srt")
         srt_name = os.path.splitext(safe_name)[0] + ".srt"
-        srt_path = os.path.join(queue_dir, srt_name)
-        with open(srt_path, "wb") as f:
-            f.write(await subtitle.read())
+        srt_path = _safe_join_within(queue_dir, srt_name)
+        await _save_upload_stream(subtitle, srt_path, MAX_SUBTITLE_SIZE, label="Subtitle")
         subtitle_filename = srt_name
 
     # Parse yt_tags
     try:
         tags = json.loads(yt_tags) if yt_tags else []
+        if not isinstance(tags, list):
+            tags = []
     except json.JSONDecodeError:
         tags = []
 
-    # Add to database
     video = db.add_video({
         "account_id": account_id,
         "filename": safe_name,
-        "original_filename": file.filename,
+        "original_filename": orig_name,
         "title": title,
         "caption": caption,
         "video_type": video_type,
@@ -588,6 +847,9 @@ async def bulk_upload(
     if not account:
         raise HTTPException(404, "Account not found")
 
+    if video_type not in VALID_VIDEO_TYPES:
+        raise HTTPException(400, f"Invalid video_type. Supported: {', '.join(VALID_VIDEO_TYPES)}")
+
     queue_dir = os.path.join(UPLOAD_DIR, str(account_id), "queue")
     os.makedirs(queue_dir, exist_ok=True)
 
@@ -598,78 +860,64 @@ async def bulk_upload(
 
     # Separate videos, captions, and subtitles
     for f in files:
-        if f.filename.lower().endswith(".txt"):
-            base = f.filename.rsplit(".", 1)[0]
+        fname = f.filename or ""
+        lower = fname.lower()
+        if lower.endswith(".txt"):
+            base = os.path.splitext(fname)[0]
             content = (await f.read()).decode("utf-8", errors="replace")
             caption_files[base] = content
-        elif f.filename.lower().endswith(".srt"):
-            base = f.filename.rsplit(".", 1)[0]
+        elif lower.endswith(".srt"):
+            base = os.path.splitext(fname)[0]
             subtitle_files[base] = await f.read()
         else:
             video_files.append(f)
 
     for file in video_files:
-        if not file.filename.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
-            results.append({"filename": file.filename, "error": "Invalid format"})
+        orig_name = file.filename or ""
+        if not orig_name.lower().endswith(VALID_VIDEO_EXTS):
+            results.append({"filename": orig_name, "ok": False, "error": "Invalid format"})
             continue
 
-        existing = db.find_queued_by_original_filename(account_id, file.filename)
+        existing = db.find_queued_by_original_filename(account_id, orig_name)
         if existing:
-            results.append({"filename": file.filename, "ok": False, "error": f"Duplikat: już w kolejce (id={existing['id']})"})
+            results.append({"filename": orig_name, "ok": False, "error": f"Duplikat: już w kolejce (id={existing['id']})"})
             continue
 
-        safe_name = "".join(c for c in file.filename if c.isalnum() or c in "._-").strip()
-        if not safe_name:
-            safe_name = f"video_{uuid.uuid4().hex[:8]}.mp4"
+        safe_name = _sanitize_filename(orig_name)
 
-        dest_path = os.path.join(queue_dir, safe_name)
+        try:
+            dest_path = _safe_join_within(queue_dir, safe_name)
+        except HTTPException:
+            results.append({"filename": orig_name, "ok": False, "error": "Invalid filename"})
+            continue
+
         counter = 1
         base, ext = os.path.splitext(safe_name)
         while os.path.exists(dest_path):
             safe_name = f"{base}_{counter}{ext}"
-            dest_path = os.path.join(queue_dir, safe_name)
+            dest_path = _safe_join_within(queue_dir, safe_name)
             counter += 1
 
-        real_dest = os.path.realpath(dest_path)
-        if not real_dest.startswith(os.path.realpath(queue_dir)):
-            results.append({"filename": file.filename, "error": "Invalid filename"})
-            continue
-
-        file_size = 0
         await file.seek(0)
-        with open(dest_path, "wb") as f:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                file_size += len(chunk)
-                if file_size > MAX_UPLOAD_SIZE:
-                    break
-                f.write(chunk)
-        if file_size > MAX_UPLOAD_SIZE:
-            os.remove(dest_path)
-            results.append({"filename": file.filename, "error": "Too large"})
-            continue
-        if file_size == 0:
-            os.remove(dest_path)
-            results.append({"filename": file.filename, "error": "Empty file"})
+        try:
+            file_size = await _save_upload_stream(file, dest_path, MAX_UPLOAD_SIZE, label="Video")
+        except HTTPException as exc:
+            results.append({"filename": orig_name, "ok": False, "error": exc.detail})
             continue
 
-        # Look for matching caption
-        file_base = file.filename.rsplit(".", 1)[0]
+        file_base = os.path.splitext(orig_name)[0]
         caption = caption_files.get(file_base, "")
 
         if caption:
-            caption_path = dest_path.rsplit(".", 1)[0] + ".txt"
-            with open(caption_path, "w") as cf:
+            caption_path = os.path.splitext(dest_path)[0] + ".txt"
+            with open(caption_path, "w", encoding="utf-8") as cf:
                 cf.write(caption)
 
-        # Look for matching subtitle (.srt)
         subtitle_filename = None
         srt_data = subtitle_files.get(file_base)
         if srt_data:
             srt_name = os.path.splitext(safe_name)[0] + ".srt"
-            srt_path = os.path.join(queue_dir, srt_name)
+            srt_path = _safe_join_within(queue_dir, srt_name)
             with open(srt_path, "wb") as sf:
                 sf.write(srt_data)
             subtitle_filename = srt_name
@@ -677,7 +925,7 @@ async def bulk_upload(
         video = db.add_video({
             "account_id": account_id,
             "filename": safe_name,
-            "original_filename": file.filename,
+            "original_filename": orig_name,
             "title": file_base.replace("_", " ").replace("-", " "),
             "caption": caption,
             "video_type": video_type,
@@ -693,53 +941,59 @@ async def bulk_upload(
 
 @app.post("/api/videos/{video_id}/publish", dependencies=[Depends(verify_token)])
 async def publish_now(video_id: int):
-    """Trigger immediate publishing of a specific video."""
-    video = db.get_video(video_id)
-    if not video:
+    """Trigger immediate publishing of a specific video (atomic claim prevents double-publish)."""
+    existing = db.get_video(video_id)
+    if not existing:
         raise HTTPException(404, "Video not found")
-    if video["status"] != "queued":
-        raise HTTPException(400, f"Video is {video['status']}, not queued")
+    if existing["status"] != "queued":
+        raise HTTPException(400, f"Video is {existing['status']}, not queued")
 
-    account = db.get_account(video["account_id"])
+    account = db.get_account(existing["account_id"])
     if not account:
         raise HTTPException(404, "Account not found")
 
-    # Clean old publish jobs to prevent memory leak
-    if len(publish_jobs) > 50:
-        for old_key in list(publish_jobs.keys())[:-20]:
-            del publish_jobs[old_key]
-
-    # Mark video as publishing atomically
-    db.update_video(video_id, {"status": "publishing"})
+    # Atomically claim the video so concurrent clicks or scheduler ticks cannot double-publish
+    video = db.claim_video_for_publish(video_id)
+    if not video:
+        raise HTTPException(409, "Video is already being published")
 
     job_id = str(uuid.uuid4())
-    publish_jobs[job_id] = {"status": "started", "video_id": video_id, "messages": []}
+    with _jobs_lock:
+        _prune_jobs(publish_jobs)
+        publish_jobs[job_id] = {"status": "started", "video_id": video_id, "messages": []}
 
     def run_publish():
         try:
-            publish_jobs[job_id]["status"] = "publishing"
-            publish_jobs[job_id]["messages"].append("Starting publish...")
+            with _jobs_lock:
+                publish_jobs[job_id]["status"] = "publishing"
+                publish_jobs[job_id]["messages"].append("Starting publish...")
             sched.do_publish(account, video)
             updated = db.get_video(video_id)
-            publish_jobs[job_id]["status"] = "done" if updated["status"] == "published" else "failed"
-            publish_jobs[job_id]["messages"].append(
-                f"Done: {updated['status']}" + (f" - {updated.get('error_message', '')}" if updated["status"] == "failed" else "")
+            final_status = "done" if updated and updated["status"] == "published" else "failed"
+            msg = (
+                f"Done: {updated['status']}"
+                + (f" - {updated.get('error_message', '')}" if updated["status"] == "failed" else "")
+                if updated else "Done: video removed"
             )
+            with _jobs_lock:
+                publish_jobs[job_id]["status"] = final_status
+                publish_jobs[job_id]["messages"].append(msg)
         except Exception as e:
-            publish_jobs[job_id]["status"] = "failed"
-            publish_jobs[job_id]["messages"].append(f"Error: {e}")
+            with _jobs_lock:
+                publish_jobs[job_id]["status"] = "failed"
+                publish_jobs[job_id]["messages"].append(f"Error: {e}")
 
-    thread = threading.Thread(target=run_publish, daemon=True)
-    thread.start()
-
+    threading.Thread(target=run_publish, daemon=True).start()
     return {"job_id": job_id, "status": "started"}
 
 
 @app.get("/api/publish/status/{job_id}", dependencies=[Depends(verify_token)])
 async def publish_status(job_id: str):
-    if job_id not in publish_jobs:
-        raise HTTPException(404, "Job not found")
-    return publish_jobs[job_id]
+    with _jobs_lock:
+        job = publish_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "Job not found")
+        return {**job, "messages": list(job["messages"])}
 
 
 @app.post("/api/videos/{video_id}/archive", dependencies=[Depends(verify_token)])
@@ -749,18 +1003,19 @@ async def archive_video(video_id: int):
     if not video:
         raise HTTPException(404, "Video not found")
 
-    video_path = os.path.join(UPLOAD_DIR, str(video["account_id"]), "queue", video["filename"])
+    queue_dir = os.path.join(UPLOAD_DIR, str(video["account_id"]), "queue")
     archive_dir = os.path.join(UPLOAD_DIR, str(video["account_id"]), "archive")
     os.makedirs(archive_dir, exist_ok=True)
 
-    if os.path.exists(video_path):
-        shutil.move(video_path, os.path.join(archive_dir, video["filename"]))
-        caption_path = video_path.rsplit(".", 1)[0] + ".txt"
-        if os.path.exists(caption_path):
-            shutil.move(caption_path, os.path.join(archive_dir, os.path.basename(caption_path)))
-        srt_path = video_path.rsplit(".", 1)[0] + ".srt"
-        if os.path.exists(srt_path):
-            shutil.move(srt_path, os.path.join(archive_dir, os.path.basename(srt_path)))
+    video_path = _safe_join_within(queue_dir, os.path.basename(video["filename"]))
+    if os.path.isfile(video_path):
+        dest_path = _safe_join_within(archive_dir, os.path.basename(video["filename"]))
+        shutil.move(video_path, dest_path)
+        src_stem = os.path.splitext(video_path)[0]
+        dst_stem = os.path.splitext(dest_path)[0]
+        for ext in (".txt", ".srt"):
+            if os.path.isfile(src_stem + ext):
+                shutil.move(src_stem + ext, dst_stem + ext)
 
     db.update_video(video_id, {"status": "archived"})
     return {"ok": True}
@@ -777,12 +1032,11 @@ async def copy_video(video_id: int, req: VideoCopyRequest):
 
     src_account = db.get_account(video["account_id"])
     dst_account = db.get_account(req.target_account_id)
-    if not dst_account:
+    if not src_account or not dst_account:
         raise HTTPException(404, "Target account not found")
     if video["account_id"] == req.target_account_id:
         raise HTTPException(400, "Cannot copy to the same account")
 
-    # Auto-convert video type based on account types
     vtype = video["video_type"]
     if src_account["type"] != dst_account["type"]:
         if dst_account["type"] == "youtube":
@@ -790,34 +1044,32 @@ async def copy_video(video_id: int, req: VideoCopyRequest):
         else:
             vtype = "reel" if vtype in ("short", "video") else vtype
 
-    # Handle filename deduplication in target queue dir
     src_dir = os.path.join(UPLOAD_DIR, str(video["account_id"]), "queue")
     dst_dir = os.path.join(UPLOAD_DIR, str(req.target_account_id), "queue")
     os.makedirs(dst_dir, exist_ok=True)
 
-    base_name, ext = os.path.splitext(video["filename"])
-    dst_filename = video["filename"]
+    src_filename = os.path.basename(video["filename"])
+    base_name, ext = os.path.splitext(src_filename)
+    dst_filename = src_filename
     counter = 1
     while os.path.exists(os.path.join(dst_dir, dst_filename)):
         dst_filename = f"{base_name}_{counter}{ext}"
         counter += 1
 
-    # Hard-link video file (saves disk space), fallback to copy
-    src_path = os.path.join(src_dir, video["filename"])
-    dst_path = os.path.join(dst_dir, dst_filename)
-    if not os.path.exists(src_path):
+    src_path = _safe_join_within(src_dir, src_filename)
+    dst_path = _safe_join_within(dst_dir, dst_filename)
+    if not os.path.isfile(src_path):
         raise HTTPException(400, "Source video file not found on disk")
     try:
         os.link(src_path, dst_path)
     except OSError:
         shutil.copy2(src_path, dst_path)
 
-    # Copy caption and subtitle files (regular copy — users may edit independently)
-    dst_base = os.path.join(dst_dir, os.path.splitext(dst_filename)[0])
-    src_base = os.path.join(src_dir, os.path.splitext(video["filename"])[0])
+    dst_base = os.path.splitext(dst_path)[0]
+    src_base = os.path.splitext(src_path)[0]
     subtitle_file = None
     for file_ext in (".txt", ".srt"):
-        if os.path.exists(src_base + file_ext):
+        if os.path.isfile(src_base + file_ext):
             shutil.copy2(src_base + file_ext, dst_base + file_ext)
             if file_ext == ".srt":
                 subtitle_file = os.path.splitext(dst_filename)[0] + ".srt"
@@ -825,17 +1077,17 @@ async def copy_video(video_id: int, req: VideoCopyRequest):
     new_video = db.add_video({
         "account_id": req.target_account_id,
         "filename": dst_filename,
-        "original_filename": video.get("original_filename", video["filename"]),
+        "original_filename": video.get("original_filename", src_filename),
         "title": video.get("title", ""),
         "caption": video.get("caption", ""),
         "video_type": vtype,
         "file_size": video.get("file_size"),
         "yt_title": video.get("yt_title"),
         "yt_description": video.get("yt_description"),
-        "yt_tags": video.get("yt_tags"),
+        "yt_tags": db._parse_json_list(video.get("yt_tags"), []),
         "yt_category": video.get("yt_category", "22"),
         "yt_privacy": video.get("yt_privacy", "public"),
-        "subtitle_file": subtitle_file or video.get("subtitle_file"),
+        "subtitle_file": subtitle_file,
         "target_ig": video.get("target_ig", 1),
         "target_fb": video.get("target_fb", 1),
         "fb_title": video.get("fb_title"),
@@ -876,7 +1128,6 @@ YT_OAUTH_SCOPES = [
     "https://www.googleapis.com/auth/youtube.force-ssl",
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
-YT_REDIRECT_URI = os.environ.get("SMM_YT_REDIRECT_URI", "http://localhost:8902/api/youtube/oauth/callback")
 
 # In-memory state for OAuth CSRF protection (state -> (account_id, created_at))
 _oauth_states: dict = {}
@@ -930,8 +1181,6 @@ async def youtube_oauth_callback(code: str = "", state: str = "", error: str = "
     if not account:
         return JSONResponse({"error": "Account not found"}, status_code=404)
 
-    # Exchange code for tokens
-    import httpx
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             token_resp = await client.post("https://oauth2.googleapis.com/token", data={
@@ -941,12 +1190,12 @@ async def youtube_oauth_callback(code: str = "", state: str = "", error: str = "
                 "grant_type": "authorization_code",
                 "redirect_uri": YT_REDIRECT_URI,
             })
-        token_data = token_resp.json()
+        token_data = _safe_json_resp(token_resp)
 
         if "error" in token_data:
-            return JSONResponse({
-                "error": f"Token exchange failed: {token_data.get('error_description', token_data['error'])}"
-            }, status_code=400)
+            err = token_data["error"]
+            detail = token_data.get("error_description") or (err.get("message") if isinstance(err, dict) else err)
+            return JSONResponse({"error": f"Token exchange failed: {detail}"}, status_code=400)
 
         refresh_token = token_data.get("refresh_token")
         if not refresh_token:
@@ -954,10 +1203,8 @@ async def youtube_oauth_callback(code: str = "", state: str = "", error: str = "
                 "error": "No refresh token received. Make sure 'access_type=offline' and 'prompt=consent' are set."
             }, status_code=400)
 
-        # Save refresh token
         db.update_account(account_id, {"yt_refresh_token": refresh_token})
 
-        # Fetch channel info with the new access token
         access_token = token_data.get("access_token")
         if access_token:
             info = publisher.fetch_yt_channel_info(
@@ -970,8 +1217,8 @@ async def youtube_oauth_callback(code: str = "", state: str = "", error: str = "
         sched.reload()
         logger.info(f"YouTube OAuth completed for account {account_id}")
 
-        # Redirect back to dashboard
-        return RedirectResponse("/social-admin-v2/#oauth-success", status_code=302)
+        redirect_target = DASHBOARD_URL.rstrip("/") + "/#oauth-success" if DASHBOARD_URL != "/" else "/#oauth-success"
+        return RedirectResponse(redirect_target, status_code=302)
 
     except Exception as e:
         logger.error(f"YouTube OAuth error: {e}")
@@ -989,41 +1236,44 @@ async def sync_published_videos(account_id: int):
 
     if account["type"] == "youtube":
         return await _sync_youtube_published(account)
-    elif account["type"] == "instagram_facebook":
+    if account["type"] == "instagram_facebook":
         return await _sync_ig_published(account)
-    else:
-        raise HTTPException(400, "Unsupported account type")
+    raise HTTPException(400, "Unsupported account type")
 
 
 async def _sync_youtube_published(account: dict) -> dict:
     """Fetch published videos from YouTube API."""
-    import httpx
-
-    access_token = publisher._get_yt_access_token(
-        account["yt_client_id"], account["yt_client_secret"], account["yt_refresh_token"]
-    )
-    if not access_token:
-        raise HTTPException(400, "YouTube token refresh failed. Re-authorize via OAuth.")
-
     synced = 0
+    all_videos = []
     errors = []
 
     try:
         async with httpx.AsyncClient(timeout=30) as client:
-            # Get channel's uploads playlist
-            ch_resp = await client.get("https://www.googleapis.com/youtube/v3/channels", params={
-                "part": "contentDetails,statistics,snippet",
-                "mine": "true",
-            }, headers={"Authorization": f"Bearer {access_token}"})
-            ch_data = ch_resp.json()
+            token_resp = await client.post("https://oauth2.googleapis.com/token", data={
+                "client_id": account.get("yt_client_id") or "",
+                "client_secret": account.get("yt_client_secret") or "",
+                "refresh_token": account.get("yt_refresh_token") or "",
+                "grant_type": "refresh_token",
+            })
+            token_data = _safe_json_resp(token_resp)
+            access_token = token_data.get("access_token")
+            if not access_token:
+                raise HTTPException(400, "YouTube token refresh failed. Re-authorize via OAuth.")
 
+            headers = {"Authorization": f"Bearer {access_token}"}
+
+            ch_resp = await client.get(
+                "https://www.googleapis.com/youtube/v3/channels",
+                params={"part": "contentDetails,statistics,snippet", "mine": "true"},
+                headers=headers,
+            )
+            ch_data = _safe_json_resp(ch_resp)
             if not ch_data.get("items"):
                 raise HTTPException(400, "Could not fetch channel info")
 
             channel = ch_data["items"][0]
             uploads_id = channel["contentDetails"]["relatedPlaylists"]["uploads"]
 
-            # Update channel stats
             snippet = channel.get("snippet", {})
             stats = channel.get("statistics", {})
             db.update_account(account["id"], {
@@ -1034,8 +1284,6 @@ async def _sync_youtube_published(account: dict) -> dict:
                 "yt_video_count": int(stats.get("videoCount", 0)),
             })
 
-            # Fetch videos from uploads playlist (max 50 per page, up to 200 total)
-            all_videos = []
             page_token = None
             for _ in range(4):  # max 4 pages = 200 videos
                 params = {
@@ -1048,32 +1296,29 @@ async def _sync_youtube_published(account: dict) -> dict:
 
                 pl_resp = await client.get(
                     "https://www.googleapis.com/youtube/v3/playlistItems",
-                    params=params,
-                    headers={"Authorization": f"Bearer {access_token}"},
+                    params=params, headers=headers,
                 )
-                pl_data = pl_resp.json()
+                pl_data = _safe_json_resp(pl_resp)
+                if "error" in pl_data:
+                    errors.append(f"YT: {pl_data['error']}")
+                    break
                 all_videos.extend(pl_data.get("items", []))
                 page_token = pl_data.get("nextPageToken")
                 if not page_token:
                     break
 
-            # Get video stats in batches of 50
             video_ids = [v["snippet"]["resourceId"]["videoId"] for v in all_videos]
             video_stats = {}
             for i in range(0, len(video_ids), 50):
-                batch = video_ids[i:i+50]
+                batch = video_ids[i:i + 50]
                 vs_resp = await client.get(
                     "https://www.googleapis.com/youtube/v3/videos",
-                    params={
-                        "part": "statistics,status",
-                        "id": ",".join(batch),
-                    },
-                    headers={"Authorization": f"Bearer {access_token}"},
+                    params={"part": "statistics,status", "id": ",".join(batch)},
+                    headers=headers,
                 )
-                for item in vs_resp.json().get("items", []):
+                for item in _safe_json_resp(vs_resp).get("items", []):
                     video_stats[item["id"]] = item
 
-            # Check which videos we already have
             existing = db.get_videos(account["id"])
             existing_yt_ids = {v.get("yt_video_id") for v in existing if v.get("yt_video_id")}
 
@@ -1082,7 +1327,7 @@ async def _sync_youtube_published(account: dict) -> dict:
                 vid_id = snippet["resourceId"]["videoId"]
 
                 if vid_id in existing_yt_ids:
-                    continue  # Already in DB
+                    continue
 
                 stats_item = video_stats.get(vid_id, {})
                 video_status = stats_item.get("status", {})
@@ -1104,7 +1349,6 @@ async def _sync_youtube_published(account: dict) -> dict:
                     "yt_url": f"https://www.youtube.com/watch?v={vid_id}",
                 }
 
-                # Parse published date
                 pub_date = snippet.get("publishedAt", "")
                 if pub_date:
                     video_data["published_at"] = pub_date
@@ -1118,14 +1362,15 @@ async def _sync_youtube_published(account: dict) -> dict:
         logger.error(f"YouTube sync error: {e}")
         errors.append(str(e))
 
-    return {"synced": synced, "total_on_platform": len(all_videos) if 'all_videos' in dir() else 0, "errors": errors}
+    return {"synced": synced, "total_on_platform": len(all_videos), "errors": errors}
 
 
 async def _sync_ig_published(account: dict) -> dict:
     """Fetch published posts from Instagram and Facebook APIs."""
-    import httpx
-
     token = account.get("fb_access_token")
+    if not token:
+        raise HTTPException(400, "Account missing API token")
+
     ig_user_id = account.get("ig_user_id")
     fb_page_id = account.get("fb_page_id")
 
@@ -1135,7 +1380,7 @@ async def _sync_ig_published(account: dict) -> dict:
 
     async with httpx.AsyncClient(timeout=30) as client:
         # ── Sync Instagram posts ────────────────────────────────
-        if token and ig_user_id:
+        if ig_user_id:
             try:
                 all_media = []
                 url = f"{publisher.GRAPH_API_BASE}/{ig_user_id}/media"
@@ -1147,12 +1392,12 @@ async def _sync_ig_published(account: dict) -> dict:
 
                 for _ in range(4):  # max 200 posts
                     resp = await client.get(url, params=params)
-                    data = resp.json()
+                    data = _safe_json_resp(resp)
                     if "error" in data:
-                        errors.append(f"IG: {data['error'].get('message', '')}")
+                        err = data["error"]
+                        errors.append(f"IG: {err.get('message', '') if isinstance(err, dict) else err}")
                         break
                     all_media.extend(data.get("data", []))
-                    # Use cursor-based pagination (not next URL which may change API version)
                     after = data.get("paging", {}).get("cursors", {}).get("after")
                     if not after:
                         break
@@ -1186,21 +1431,28 @@ async def _sync_ig_published(account: dict) -> dict:
                 errors.append(f"IG: {e}")
 
         # ── Sync Facebook Page videos ───────────────────────────
-        if token and fb_page_id:
+        if fb_page_id:
             try:
+                pt_resp = await client.get(
+                    f"{publisher.GRAPH_API_BASE}/{fb_page_id}",
+                    params={"access_token": token, "fields": "access_token"},
+                )
+                page_token = _safe_json_resp(pt_resp).get("access_token") or token
+
                 all_fb = []
                 url = f"{publisher.GRAPH_API_BASE}/{fb_page_id}/videos"
                 params = {
-                    "access_token": token,
+                    "access_token": page_token,
                     "fields": "id,title,description,permalink_url,created_time,length,views,source",
                     "limit": 50,
                 }
 
                 for _ in range(4):
                     resp = await client.get(url, params=params)
-                    data = resp.json()
+                    data = _safe_json_resp(resp)
                     if "error" in data:
-                        errors.append(f"FB: {data['error'].get('message', '')}")
+                        err = data["error"]
+                        errors.append(f"FB: {err.get('message', '') if isinstance(err, dict) else err}")
                         break
                     all_fb.extend(data.get("data", []))
                     after = data.get("paging", {}).get("cursors", {}).get("after")
@@ -1233,9 +1485,6 @@ async def _sync_ig_published(account: dict) -> dict:
                 logger.error(f"FB sync error: {e}")
                 errors.append(f"FB: {e}")
 
-    if not token:
-        raise HTTPException(400, "Account missing API token")
-
     return {"synced": synced, "total_on_platform": total, "errors": errors}
 
 
@@ -1250,40 +1499,10 @@ async def global_stats():
 
 @app.get("/api/logs", dependencies=[Depends(verify_token)])
 async def get_logs(account_id: Optional[int] = None, limit: int = 50):
-    return db.get_publish_logs(account_id=account_id, limit=limit)
+    return db.get_publish_logs(account_id=account_id, limit=min(max(1, limit), 500))
 
 
 # ── Films ─────────────────────────────────────────────────────────────
-
-class FilmUpdate(BaseModel):
-    title: Optional[str] = None
-    fb_description: Optional[str] = None
-    yt_description: Optional[str] = None
-    yt_tags: Optional[list[str]] = None
-    yt_category: Optional[str] = None
-    yt_privacy: Optional[str] = None
-    fb_account_id: Optional[int] = None
-    fb_publish_date: Optional[str] = None
-    fb_status: Optional[str] = None
-    yt_account_id: Optional[int] = None
-    yt_publish_date: Optional[str] = None
-    yt_status: Optional[str] = None
-    topic_prefixes: Optional[str] = None
-    fb_comment_template: Optional[str] = None
-
-
-class FilmScheduleUpdate(BaseModel):
-    fb_account_id: Optional[int] = None
-    fb_publish_time: str = "12:00"
-    fb_day_of_week: str = "*"
-    fb_enabled: bool = False
-    fb_start_date: Optional[str] = None
-    yt_account_id: Optional[int] = None
-    yt_publish_time: str = "18:00"
-    yt_day_of_week: str = "*"
-    yt_enabled: bool = False
-    yt_start_date: Optional[str] = None
-
 
 @app.get("/api/films/schedule", dependencies=[Depends(verify_token)])
 async def get_film_schedule():
@@ -1303,13 +1522,6 @@ async def update_film_schedule(data: FilmScheduleUpdate):
     return db.update_film_schedule(data.model_dump())
 
 
-class FilmScheduleFBUpdate(BaseModel):
-    publish_time: str = "12:00"
-    day_of_week: str = "*"
-    enabled: bool = False
-    start_date: Optional[str] = None
-
-
 @app.get("/api/films/schedule/fb", dependencies=[Depends(verify_token)])
 async def get_film_schedules_fb():
     schedules = db.get_film_schedules_fb()
@@ -1319,7 +1531,6 @@ async def get_film_schedules_fb():
 
 @app.put("/api/films/schedule/fb/{account_id}", dependencies=[Depends(verify_token)])
 async def update_film_schedule_fb(account_id: int, data: FilmScheduleFBUpdate):
-    # Verify account exists and is instagram_facebook type
     acc = db.get_account(account_id)
     if not acc or acc["type"] != "instagram_facebook":
         raise HTTPException(404, "FB account not found")
@@ -1372,18 +1583,32 @@ async def upload_film(
     yt_account_id: Optional[int] = Form(None),
     yt_publish_date: Optional[str] = Form(None),
 ):
-    """Upload a film with optional thumbnail and SRT subtitles."""
-    # Validate video format
-    ext = os.path.splitext(video.filename)[1].lower()
-    if ext not in (".mp4", ".mov", ".avi", ".mkv", ".webm"):
+    """Upload a film with optional thumbnail and SRT subtitles (streamed to disk to avoid OOM)."""
+    video_orig = video.filename or ""
+    ext = os.path.splitext(video_orig)[1].lower()
+    if ext not in VALID_VIDEO_EXTS:
         raise HTTPException(400, "Invalid video format")
 
-    # Create film record first to get ID
+    if yt_privacy not in ("public", "unlisted", "private"):
+        raise HTTPException(400, "Invalid yt_privacy. Supported: public, unlisted, private")
+
+    thumb_ext = ""
+    if thumbnail and thumbnail.filename:
+        thumb_ext = os.path.splitext(thumbnail.filename)[1].lower()
+        if thumb_ext not in VALID_THUMB_EXTS:
+            raise HTTPException(400, "Invalid thumbnail format. Supported: jpg, jpeg, png, webp")
+
+    sub_ext = ""
+    if subtitle and subtitle.filename:
+        sub_ext = os.path.splitext(subtitle.filename)[1].lower()
+        if sub_ext not in VALID_SUBTITLE_EXTS:
+            raise HTTPException(400, "Invalid subtitle format. Supported: srt, vtt")
+
     tags_list = [t.strip() for t in yt_tags.split(",") if t.strip()] if yt_tags else []
     film_data = {
-        "video_filename": "",  # placeholder
-        "original_filename": video.filename,
-        "title": title or os.path.splitext(video.filename)[0],
+        "video_filename": "",
+        "original_filename": video_orig,
+        "title": title or os.path.splitext(os.path.basename(video_orig))[0],
         "fb_description": fb_description,
         "yt_description": yt_description,
         "yt_tags": tags_list,
@@ -1399,64 +1624,53 @@ async def upload_film(
     film_dir = os.path.join(FILMS_DIR, str(film_id))
     os.makedirs(film_dir, exist_ok=True)
 
-    # Save video file
-    video_filename = f"video{ext}"
-    video_path = os.path.join(film_dir, video_filename)
-    content = await video.read()
-    with open(video_path, "wb") as f:
-        f.write(content)
-
-    update = {
-        "video_filename": video_filename,
-        "file_size": len(content),
-    }
-
-    # Detect duration
     try:
-        import subprocess
-        probe = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-             "-of", "default=noprint_wrappers=1:nokey=1", video_path],
-            capture_output=True, text=True, timeout=30
-        )
-        if probe.returncode == 0 and probe.stdout.strip():
-            update["duration"] = float(probe.stdout.strip())
-    except Exception:
-        pass
+        video_filename = f"video{ext}"
+        video_path = _safe_join_within(film_dir, video_filename)
+        file_size = await _save_upload_stream(video, video_path, MAX_FILM_UPLOAD_SIZE, label="Film video")
 
-    # Save thumbnail
-    if thumbnail and thumbnail.filename:
-        thumb_ext = os.path.splitext(thumbnail.filename)[1].lower()
-        if thumb_ext in (".jpg", ".jpeg", ".png", ".webp"):
+        update = {
+            "video_filename": video_filename,
+            "file_size": file_size,
+        }
+
+        # Detect duration via ffprobe
+        try:
+            probe = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+                capture_output=True, text=True, timeout=30
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                update["duration"] = float(probe.stdout.strip())
+        except Exception:
+            pass
+
+        if thumbnail and thumbnail.filename:
             thumb_filename = f"thumbnail{thumb_ext}"
-            thumb_path = os.path.join(film_dir, thumb_filename)
-            thumb_content = await thumbnail.read()
-            with open(thumb_path, "wb") as f:
-                f.write(thumb_content)
+            thumb_path = _safe_join_within(film_dir, thumb_filename)
+            await _save_upload_stream(thumbnail, thumb_path, MAX_THUMBNAIL_SIZE, label="Thumbnail")
             update["thumbnail_filename"] = thumb_filename
 
-    # Save subtitle
-    if subtitle and subtitle.filename:
-        sub_ext = os.path.splitext(subtitle.filename)[1].lower()
-        if sub_ext in (".srt", ".vtt"):
+        if subtitle and subtitle.filename:
             sub_filename = f"subtitles{sub_ext}"
-            sub_path = os.path.join(film_dir, sub_filename)
-            sub_content = await subtitle.read()
-            with open(sub_path, "wb") as f:
-                f.write(sub_content)
+            sub_path = _safe_join_within(film_dir, sub_filename)
+            await _save_upload_stream(subtitle, sub_path, MAX_SUBTITLE_SIZE, label="Subtitle")
             update["subtitle_filename"] = sub_filename
 
-    # For YT: if no account provided, try to get from global YT schedule
-    if not update.get("yt_account_id") and not film_data.get("yt_account_id") and not film_data.get("yt_publish_date"):
-        _, yt_acct = db.get_next_film_slot("yt")
-        if yt_acct:
-            update["yt_account_id"] = yt_acct
+        if not update.get("yt_account_id") and not film_data.get("yt_account_id") and not film_data.get("yt_publish_date"):
+            _, yt_acct = db.get_next_film_slot("yt")
+            if yt_acct:
+                update["yt_account_id"] = yt_acct
 
-    film = db.update_film(film_id, update)
-
-    # Auto-assign schedule slots if film is complete
-    film = db.auto_assign_film_slots(film_id)
-    return film
+        db.update_film(film_id, update)
+        return db.auto_assign_film_slots(film_id)
+    except Exception:
+        # Roll back partial directory and DB row if upload/validation fails
+        db.delete_film(film_id)
+        if os.path.exists(film_dir):
+            shutil.rmtree(film_dir, ignore_errors=True)
+        raise
 
 
 @app.get("/api/films/{film_id}", dependencies=[Depends(verify_token)])
@@ -1475,20 +1689,17 @@ async def update_film(film_id: int, data: FilmUpdate):
     film = db.get_film(film_id)
     if not film:
         raise HTTPException(404, "Film not found")
-    update_data = {k: v for k, v in data.model_dump().items() if v is not None}
-    # Auto-set status to scheduled if date+account provided
-    if "fb_publish_date" in update_data and update_data["fb_publish_date"]:
+    update_data = data.model_dump(exclude_unset=True)
+    if update_data.get("fb_publish_date"):
         fb_acc = update_data.get("fb_account_id", film.get("fb_account_id"))
         if fb_acc and film.get("fb_status") in ("draft", "failed"):
-            update_data["fb_status"] = "scheduled"
-    if "yt_publish_date" in update_data and update_data["yt_publish_date"]:
+            update_data.setdefault("fb_status", "scheduled")
+    if update_data.get("yt_publish_date"):
         yt_acc = update_data.get("yt_account_id", film.get("yt_account_id"))
         if yt_acc and film.get("yt_status") in ("draft", "failed"):
-            update_data["yt_status"] = "scheduled"
-    result = db.update_film(film_id, update_data)
-    # Auto-assign schedule slots if film became complete
-    result = db.auto_assign_film_slots(film_id)
-    return result
+            update_data.setdefault("yt_status", "scheduled")
+    db.update_film(film_id, update_data)
+    return db.auto_assign_film_slots(film_id)
 
 
 @app.delete("/api/films/{film_id}", dependencies=[Depends(verify_token)])
@@ -1496,7 +1707,6 @@ async def delete_film(film_id: int):
     film = db.get_film(film_id)
     if not film:
         raise HTTPException(404, "Film not found")
-    # Delete files
     film_dir = os.path.join(FILMS_DIR, str(film_id))
     if os.path.exists(film_dir):
         shutil.rmtree(film_dir)
@@ -1519,15 +1729,15 @@ async def publish_film_now(film_id: int, platform: str):
     if not account:
         raise HTTPException(400, "Account not found")
 
-    # Mark scheduled so the scheduler picks it up immediately
+    now_tz = datetime.now(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M")
     db.update_film(film_id, {
         f"{platform}_status": "scheduled",
-        f"{platform}_publish_date": datetime.now().isoformat(),
+        f"{platform}_publish_date": now_tz,
     })
     return {"ok": True, "message": f"Film queued for immediate {platform} publish"}
 
 
-# ── Reel ↔ Film linking + AI comment generation ────────────────────
+# ── Reel <-> Film linking + AI comment generation ──────────────────
 
 @app.get("/api/films/{film_id}/linked-reels", dependencies=[Depends(verify_token)])
 async def list_linked_reels(film_id: int):
@@ -1547,9 +1757,8 @@ async def auto_link_reels(film_id: int):
 
 
 @app.post("/api/films/{film_id}/generate-comments", dependencies=[Depends(verify_token)])
-async def generate_film_comments_bulk(film_id: int, regenerate: bool = False):
-    """For all queued reels linked to this film, generate AI FB comments."""
-    import ai_client
+def generate_film_comments_bulk(film_id: int, regenerate: bool = False):
+    """For all queued reels linked to this film, generate AI FB comments (runs in threadpool)."""
     film = db.get_film(film_id)
     if not film:
         raise HTTPException(404, "Film not found")
@@ -1585,9 +1794,8 @@ async def generate_film_comments_bulk(film_id: int, regenerate: bool = False):
 
 
 @app.post("/api/videos/{video_id}/generate-film-comment", dependencies=[Depends(verify_token)])
-async def generate_film_comment_one(video_id: int):
+def generate_film_comment_one(video_id: int):
     """Generate an AI FB comment for a single reel (must have source_film_id set)."""
-    import ai_client
     video = db.get_video(video_id)
     if not video:
         raise HTTPException(404, "Video not found")
@@ -1616,15 +1824,13 @@ async def generate_film_comment_one(video_id: int):
     return {"ok": True, "fb_comment_text": text}
 
 
-
-
 @app.post("/api/films/{film_id}/upload-file", dependencies=[Depends(verify_token)])
 async def upload_film_file(
     film_id: int,
     thumbnail: Optional[UploadFile] = File(None),
     subtitle: Optional[UploadFile] = File(None),
 ):
-    """Upload or replace thumbnail/subtitle for an existing film."""
+    """Upload or replace thumbnail/subtitle for an existing film and auto-assign slots if ready."""
     film = db.get_film(film_id)
     if not film:
         raise HTTPException(404, "Film not found")
@@ -1634,54 +1840,44 @@ async def upload_film_file(
 
     if thumbnail and thumbnail.filename:
         thumb_ext = os.path.splitext(thumbnail.filename)[1].lower()
-        if thumb_ext in (".jpg", ".jpeg", ".png", ".webp"):
-            thumb_filename = f"thumbnail{thumb_ext}"
-            content = await thumbnail.read()
-            with open(os.path.join(film_dir, thumb_filename), "wb") as f:
-                f.write(content)
-            update["thumbnail_filename"] = thumb_filename
+        if thumb_ext not in VALID_THUMB_EXTS:
+            raise HTTPException(400, "Invalid thumbnail format. Supported: jpg, jpeg, png, webp")
+        thumb_filename = f"thumbnail{thumb_ext}"
+        thumb_path = _safe_join_within(film_dir, thumb_filename)
+        await _save_upload_stream(thumbnail, thumb_path, MAX_THUMBNAIL_SIZE, label="Thumbnail")
+        update["thumbnail_filename"] = thumb_filename
 
     if subtitle and subtitle.filename:
         sub_ext = os.path.splitext(subtitle.filename)[1].lower()
-        if sub_ext in (".srt", ".vtt"):
-            sub_filename = f"subtitles{sub_ext}"
-            content = await subtitle.read()
-            with open(os.path.join(film_dir, sub_filename), "wb") as f:
-                f.write(content)
-            update["subtitle_filename"] = sub_filename
+        if sub_ext not in VALID_SUBTITLE_EXTS:
+            raise HTTPException(400, "Invalid subtitle format. Supported: srt, vtt")
+        sub_filename = f"subtitles{sub_ext}"
+        sub_path = _safe_join_within(film_dir, sub_filename)
+        await _save_upload_stream(subtitle, sub_path, MAX_SUBTITLE_SIZE, label="Subtitle")
+        update["subtitle_filename"] = sub_filename
 
     if update:
-        return db.update_film(film_id, update)
+        db.update_film(film_id, update)
+        return db.auto_assign_film_slots(film_id)
     return film
 
 
 @app.get("/api/film-file/{film_id}/{filename}")
 async def serve_film_file(film_id: int, filename: str, request: Request):
     """Serve film files (video, thumbnail, srt)."""
-    token = request.query_params.get("token", "")
-    auth = request.headers.get("Authorization", "")
-    auth_token = auth[7:] if auth.startswith("Bearer ") else ""
-    if not (secrets.compare_digest(token, API_TOKEN) if token else False) and \
-       not (secrets.compare_digest(auth_token, API_TOKEN) if auth_token else False):
-        raise HTTPException(401, "Unauthorized")
+    _verify_media_token(request)
 
     safe_filename = os.path.basename(filename)
-    file_path = os.path.join(FILMS_DIR, str(film_id), safe_filename)
-    real_path = os.path.realpath(file_path)
-    if not real_path.startswith(os.path.realpath(FILMS_DIR)):
+    if not safe_filename or safe_filename in (".", ".."):
         raise HTTPException(400, "Invalid path")
-    if not os.path.exists(real_path):
+
+    film_dir = _safe_join_within(FILMS_DIR, str(film_id))
+    real_path = _safe_join_within(film_dir, safe_filename)
+    if not os.path.isfile(real_path):
         raise HTTPException(404, "File not found")
 
-    # Determine content type
     ext = os.path.splitext(safe_filename)[1].lower()
-    media_types = {
-        ".mp4": "video/mp4", ".mov": "video/quicktime", ".avi": "video/x-msvideo",
-        ".mkv": "video/x-matroska", ".webm": "video/webm",
-        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
-        ".srt": "application/x-subrip", ".vtt": "text/vtt",
-    }
-    return FileResponse(real_path, media_type=media_types.get(ext, "application/octet-stream"))
+    return FileResponse(real_path, media_type=MEDIA_TYPES.get(ext, "application/octet-stream"))
 
 
 # ── Video Streaming ──────────────────────────────────────────────────
@@ -1689,26 +1885,22 @@ async def serve_film_file(film_id: int, filename: str, request: Request):
 @app.get("/api/video-file/{account_id}/{subdir}/{filename}")
 async def serve_video(account_id: int, subdir: str, filename: str, request: Request):
     """Serve video files. Accepts token in query param or Authorization header."""
-    token = request.query_params.get("token", "")
-    auth = request.headers.get("Authorization", "")
-    auth_token = auth[7:] if auth.startswith("Bearer ") else ""
-    if not (secrets.compare_digest(token, API_TOKEN) if token else False) and \
-       not (secrets.compare_digest(auth_token, API_TOKEN) if auth_token else False):
-        raise HTTPException(401, "Unauthorized")
+    _verify_media_token(request)
 
     if subdir not in ("queue", "archive"):
         raise HTTPException(400, "Invalid directory")
 
     safe_filename = os.path.basename(filename)
-    file_path = os.path.join(UPLOAD_DIR, str(account_id), subdir, safe_filename)
-    real_path = os.path.realpath(file_path)
-
-    if not real_path.startswith(os.path.realpath(UPLOAD_DIR)):
+    if not safe_filename or safe_filename in (".", ".."):
         raise HTTPException(400, "Invalid path")
-    if not os.path.exists(real_path):
+
+    subdir_path = _safe_join_within(UPLOAD_DIR, str(account_id), subdir)
+    real_path = _safe_join_within(subdir_path, safe_filename)
+    if not os.path.isfile(real_path):
         raise HTTPException(404, "File not found")
 
-    return FileResponse(real_path, media_type="video/mp4")
+    ext = os.path.splitext(safe_filename)[1].lower()
+    return FileResponse(real_path, media_type=MEDIA_TYPES.get(ext, "video/mp4"))
 
 
 # ── Comments Endpoints ──────────────────────────────────────────────
@@ -1717,7 +1909,6 @@ async def serve_video(account_id: int, subdir: str, filename: str, request: Requ
 async def list_comments(account_id: int, filter: str = "all", platform: str = None,
                         video_id: str = None, sort: str = "newest",
                         limit: int = 200, offset: int = 0):
-    from datetime import datetime as _dt
     since = None
     reply_status = None
     if filter == "unsent":
@@ -1726,7 +1917,7 @@ async def list_comments(account_id: int, filter: str = "all", platform: str = No
         reply_status = "no_reply"
     elif filter == "week_no_reply":
         reply_status = "no_reply"
-        since = (_dt.now() - timedelta(days=7)).isoformat()
+        since = (datetime.now(ZoneInfo(TIMEZONE)) - timedelta(days=7)).isoformat()
     elif filter == "oldest_no_reply":
         reply_status = "no_reply"
         sort = "oldest"
@@ -1738,7 +1929,7 @@ async def list_comments(account_id: int, filter: str = "all", platform: str = No
         reply_status = "failed"
     return db.get_comments(account_id, reply_status=reply_status, platform=platform,
                            video_id=video_id, since_date=since, sort=sort,
-                           limit=limit, offset=offset)
+                           limit=min(max(1, limit), 1000), offset=max(0, offset))
 
 
 @app.get("/api/accounts/{account_id}/comments/stats", dependencies=[Depends(verify_token)])
@@ -1771,48 +1962,61 @@ async def fetch_comments(account_id: int):
         raise HTTPException(404, "Account not found")
 
     job_id = str(uuid.uuid4())
-    background_jobs[job_id] = {"type": "fetch", "status": "started", "progress": "", "result": None}
+    with _jobs_lock:
+        _prune_jobs(background_jobs)
+        background_jobs[job_id] = {"type": "fetch", "status": "started", "progress": "", "result": None}
 
     def run_fetch():
         try:
-            background_jobs[job_id]["status"] = "running"
+            with _jobs_lock:
+                background_jobs[job_id]["status"] = "running"
             comments = []
             if account["type"] == "youtube":
                 if not account.get("yt_refresh_token") or not account.get("yt_channel_id"):
-                    background_jobs[job_id] = {"type": "fetch", "status": "failed",
-                                                "progress": "YouTube not configured", "result": None}
+                    with _jobs_lock:
+                        background_jobs[job_id] = {
+                            "type": "fetch", "status": "failed",
+                            "progress": "YouTube not configured", "result": None,
+                        }
                     return
-                background_jobs[job_id]["progress"] = "Pobieranie komentarzy z YouTube..."
+                with _jobs_lock:
+                    background_jobs[job_id]["progress"] = "Pobieranie komentarzy z YouTube..."
                 comments = publisher.fetch_yt_comments(
                     account["yt_client_id"], account["yt_client_secret"],
                     account["yt_refresh_token"], account["yt_channel_id"])
             elif account["type"] == "instagram_facebook":
                 if account.get("ig_user_id") and account.get("fb_access_token"):
-                    background_jobs[job_id]["progress"] = "Pobieranie komentarzy z Instagram..."
+                    with _jobs_lock:
+                        background_jobs[job_id]["progress"] = "Pobieranie komentarzy z Instagram..."
                     comments.extend(publisher.fetch_ig_comments(
-                        account["fb_access_token"], account["ig_user_id"]))
+                        account["fb_access_token"], account["ig_user_id"],
+                        owner_username=account.get("ig_username") or ""))
                 if account.get("fb_page_id") and account.get("fb_access_token"):
-                    background_jobs[job_id]["progress"] = "Pobieranie komentarzy z Facebook..."
+                    with _jobs_lock:
+                        background_jobs[job_id]["progress"] = "Pobieranie komentarzy z Facebook..."
                     comments.extend(publisher.fetch_fb_comments(
                         account["fb_access_token"], account["fb_page_id"]))
 
-            # Store in DB (dedup via upsert)
             new_count = 0
             for c in comments:
                 c["account_id"] = account_id
-                result = db.upsert_comment(c)
-                if result.get("fetched_at") and result["fetched_at"] >= datetime.now().strftime("%Y-%m-%d"):
+                _, created = db.upsert_comment_ex(c)
+                if created:
                     new_count += 1
 
-            background_jobs[job_id] = {
-                "type": "fetch", "status": "done",
-                "progress": f"Gotowe: {len(comments)} komentarzy ({new_count} nowych)",
-                "result": {"total": len(comments), "new": new_count},
-            }
+            with _jobs_lock:
+                background_jobs[job_id] = {
+                    "type": "fetch", "status": "done",
+                    "progress": f"Gotowe: {len(comments)} komentarzy ({new_count} nowych)",
+                    "result": {"total": len(comments), "new": new_count},
+                }
         except Exception as e:
             logger.error(f"Comment fetch error: {e}")
-            background_jobs[job_id] = {"type": "fetch", "status": "failed",
-                                        "progress": f"Błąd: {e}", "result": None}
+            with _jobs_lock:
+                background_jobs[job_id] = {
+                    "type": "fetch", "status": "failed",
+                    "progress": f"Błąd: {e}", "result": None,
+                }
 
     threading.Thread(target=run_fetch, daemon=True).start()
     return {"job_id": job_id}
@@ -1820,22 +2024,43 @@ async def fetch_comments(account_id: int):
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(verify_token)])
 async def job_status(job_id: str):
-    if job_id not in background_jobs:
-        raise HTTPException(404, "Job not found")
-    return background_jobs[job_id]
+    with _jobs_lock:
+        job = background_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "Job not found")
+        return dict(job)
 
 
 # ── Comment Reply Sending ──────────────────────────────────────────
 
+def _dispatch_comment_reply(account: dict, c: dict) -> dict:
+    if c["platform"] == "youtube":
+        return publisher.send_yt_reply(
+            account["yt_client_id"], account["yt_client_secret"],
+            account["yt_refresh_token"], c["platform_comment_id"], c["reply_text"]
+        )
+    if c["platform"] == "instagram":
+        return publisher.send_ig_reply(
+            account["fb_access_token"], c["platform_video_id"],
+            c["platform_comment_id"], c["reply_text"]
+        )
+    if c["platform"] == "facebook":
+        return publisher.send_fb_reply(
+            account["fb_access_token"], account["fb_page_id"],
+            c["platform_comment_id"], c["reply_text"]
+        )
+    return {"success": False, "error": "Unknown platform"}
+
+
 @app.post("/api/comments/{comment_id}/send", dependencies=[Depends(verify_token)])
-async def send_comment_reply(comment_id: int):
+def send_comment_reply(comment_id: int):
     c = db.get_comment(comment_id)
     if not c:
         raise HTTPException(404, "Comment not found")
     if not c.get("reply_text"):
         raise HTTPException(400, "No reply text")
-    if c["reply_status"] == "sent":
-        raise HTTPException(400, "Already sent")
+    if c["reply_status"] in ("sent", "sending"):
+        raise HTTPException(400, f"Reply already {c['reply_status']}")
 
     account = db.get_account(c["account_id"])
     if not account:
@@ -1844,35 +2069,23 @@ async def send_comment_reply(comment_id: int):
     db.update_comment(comment_id, {"reply_status": "sending"})
 
     try:
-        if c["platform"] == "youtube":
-            result = publisher.send_yt_reply(
-                account["yt_client_id"], account["yt_client_secret"],
-                account["yt_refresh_token"], c["platform_comment_id"], c["reply_text"])
-        elif c["platform"] == "instagram":
-            result = publisher.send_ig_reply(
-                account["fb_access_token"], c["platform_video_id"],
-                c["platform_comment_id"], c["reply_text"])
-        elif c["platform"] == "facebook":
-            result = publisher.send_fb_reply(
-                account["fb_access_token"], account["fb_page_id"],
-                c["platform_comment_id"], c["reply_text"])
-        else:
-            result = {"success": False, "error": "Unknown platform"}
+        result = _dispatch_comment_reply(account, c)
 
         if result.get("success"):
             db.update_comment(comment_id, {
                 "reply_status": "sent",
-                "reply_sent_at": datetime.now().isoformat(),
+                "reply_sent_at": datetime.now(ZoneInfo(TIMEZONE)).isoformat(),
                 "reply_platform_id": result.get("reply_id"),
+                "reply_error": None,
                 "has_owner_reply": 1,
             })
             return {"ok": True, "reply_id": result.get("reply_id")}
-        else:
-            db.update_comment(comment_id, {
-                "reply_status": "failed",
-                "reply_error": result.get("error", "Unknown error"),
-            })
-            raise HTTPException(500, result.get("error", "Send failed"))
+
+        db.update_comment(comment_id, {
+            "reply_status": "failed",
+            "reply_error": result.get("error", "Unknown error"),
+        })
+        raise HTTPException(500, result.get("error", "Send failed"))
     except HTTPException:
         raise
     except Exception as e:
@@ -1882,46 +2095,47 @@ async def send_comment_reply(comment_id: int):
 
 @app.post("/api/accounts/{account_id}/comments/send-all", dependencies=[Depends(verify_token)])
 async def send_all_replies(account_id: int, req: BulkSendRequest):
-    """Send all pending replies (draft/edited) in background."""
+    """Send all pending replies (draft/edited) in background, scoped strictly to account_id."""
     account = db.get_account(account_id)
     if not account:
         raise HTTPException(404, "Account not found")
 
     if req.comment_ids:
         pending = [db.get_comment(cid) for cid in req.comment_ids]
-        pending = [c for c in pending if c and c["reply_text"]]
+        pending = [
+            c for c in pending
+            if c
+            and c["account_id"] == account_id
+            and c.get("reply_text")
+            and c["reply_status"] not in ("sent", "sending")
+        ]
     else:
         pending = db.get_comments(account_id, reply_status="draft")
 
     job_id = str(uuid.uuid4())
-    background_jobs[job_id] = {"type": "send", "status": "running", "progress": "0/0", "result": None}
+    with _jobs_lock:
+        _prune_jobs(background_jobs)
+        background_jobs[job_id] = {
+            "type": "send", "status": "running", "progress": f"0/{len(pending)}", "result": None,
+        }
 
     def run_send():
         sent = 0
         failed = 0
         for i, c in enumerate(pending):
-            background_jobs[job_id]["progress"] = f"{i+1}/{len(pending)}"
+            with _jobs_lock:
+                background_jobs[job_id]["progress"] = f"{i + 1}/{len(pending)}"
             try:
                 db.update_comment(c["id"], {"reply_status": "sending"})
-                if c["platform"] == "youtube":
-                    result = publisher.send_yt_reply(
-                        account["yt_client_id"], account["yt_client_secret"],
-                        account["yt_refresh_token"], c["platform_comment_id"], c["reply_text"])
-                elif c["platform"] == "instagram":
-                    result = publisher.send_ig_reply(
-                        account["fb_access_token"], c["platform_video_id"],
-                        c["platform_comment_id"], c["reply_text"])
-                elif c["platform"] == "facebook":
-                    result = publisher.send_fb_reply(
-                        account["fb_access_token"], account["fb_page_id"],
-                        c["platform_comment_id"], c["reply_text"])
-                else:
-                    result = {"success": False, "error": "Unknown platform"}
+                result = _dispatch_comment_reply(account, c)
 
                 if result.get("success"):
                     db.update_comment(c["id"], {
-                        "reply_status": "sent", "reply_sent_at": datetime.now().isoformat(),
-                        "reply_platform_id": result.get("reply_id"), "has_owner_reply": 1,
+                        "reply_status": "sent",
+                        "reply_sent_at": datetime.now(ZoneInfo(TIMEZONE)).isoformat(),
+                        "reply_platform_id": result.get("reply_id"),
+                        "reply_error": None,
+                        "has_owner_reply": 1,
                     })
                     sent += 1
                 else:
@@ -1932,11 +2146,12 @@ async def send_all_replies(account_id: int, req: BulkSendRequest):
                 failed += 1
             time.sleep(1)  # Rate limit protection
 
-        background_jobs[job_id] = {
-            "type": "send", "status": "done",
-            "progress": f"Wysłano {sent}, błędów {failed}",
-            "result": {"sent": sent, "failed": failed},
-        }
+        with _jobs_lock:
+            background_jobs[job_id] = {
+                "type": "send", "status": "done",
+                "progress": f"Wysłano {sent}, błędów {failed}",
+                "result": {"sent": sent, "failed": failed},
+            }
 
     threading.Thread(target=run_send, daemon=True).start()
     return {"job_id": job_id, "pending": len(pending)}
@@ -1954,23 +2169,26 @@ async def get_ai_settings():
 
 @app.put("/api/ai-settings", dependencies=[Depends(verify_token)])
 async def update_ai_settings(req: AISettingsUpdate):
-    if req.provider not in ("anthropic", "openai", "google"):
-        raise HTTPException(400, "Invalid provider")
-    result = db.upsert_ai_settings({
-        "provider": req.provider, "api_key": req.api_key, "model_name": req.model_name,
-    })
+    try:
+        result = db.upsert_ai_settings({
+            "provider": req.provider,
+            "api_key": req.api_key or "",
+            "model_name": req.model_name,
+        })
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     result["api_key"] = "***configured***"
     return result
 
 
-@app.get("/api/ai-models")
+@app.get("/api/ai-models", dependencies=[Depends(verify_token)])
 async def list_ai_models():
     return ai_client.MODELS
 
 
-@app.get("/api/ai-tones")
+@app.get("/api/ai-tones", dependencies=[Depends(verify_token)])
 async def list_ai_tones():
-    return {k: v for k, v in ai_client.TONE_PRESETS.items()}
+    return dict(ai_client.TONE_PRESETS)
 
 
 @app.get("/api/accounts/{account_id}/comment-tone", dependencies=[Depends(verify_token)])
@@ -2003,14 +2221,19 @@ async def generate_replies(account_id: int, req: AIGenerateRequest):
         raise HTTPException(400, "No comments to process")
 
     job_id = str(uuid.uuid4())
-    background_jobs[job_id] = {"type": "generate", "status": "running",
-                                "progress": f"0/{len(targets)}", "result": None}
+    with _jobs_lock:
+        _prune_jobs(background_jobs)
+        background_jobs[job_id] = {
+            "type": "generate", "status": "running",
+            "progress": f"0/{len(targets)}", "result": None,
+        }
 
     def run_generate():
         generated = 0
         errors = 0
         for i, c in enumerate(targets):
-            background_jobs[job_id]["progress"] = f"{i+1}/{len(targets)}"
+            with _jobs_lock:
+                background_jobs[job_id]["progress"] = f"{i + 1}/{len(targets)}"
             try:
                 reply = ai_client.generate_reply(
                     settings["provider"], settings["api_key"], settings["model_name"],
@@ -2025,11 +2248,12 @@ async def generate_replies(account_id: int, req: AIGenerateRequest):
                 errors += 1
             time.sleep(0.5)  # Rate limit
 
-        background_jobs[job_id] = {
-            "type": "generate", "status": "done",
-            "progress": f"Wygenerowano {generated}, błędów {errors}",
-            "result": {"generated": generated, "errors": errors},
-        }
+        with _jobs_lock:
+            background_jobs[job_id] = {
+                "type": "generate", "status": "done",
+                "progress": f"Wygenerowano {generated}, błędów {errors}",
+                "result": {"generated": generated, "errors": errors},
+            }
 
     threading.Thread(target=run_generate, daemon=True).start()
     return {"job_id": job_id, "target_count": len(targets)}
@@ -2039,11 +2263,12 @@ async def generate_replies(account_id: int, req: AIGenerateRequest):
 
 @app.get("/api/accounts/{account_id}/comments/export", dependencies=[Depends(verify_token)])
 async def export_comments(account_id: int, filter: str = "all"):
-    from datetime import datetime as _dt
-    comments = db.get_comments(account_id, reply_status="no_reply" if filter == "no_reply" else None, limit=10000)
+    now = datetime.now(ZoneInfo(TIMEZONE))
+    reply_status = filter if filter in ("unsent", "no_reply", "draft", "sent", "failed") else None
+    comments = db.get_comments(account_id, reply_status=reply_status, limit=10000)
     export = {
         "account_id": account_id,
-        "exported_at": _dt.now().isoformat(),
+        "exported_at": now.isoformat(),
         "count": len(comments),
         "comments": [{
             "platform_comment_id": c["platform_comment_id"],
@@ -2057,39 +2282,38 @@ async def export_comments(account_id: int, filter: str = "all"):
         } for c in comments],
     }
     return JSONResponse(content=export, headers={
-        "Content-Disposition": f"attachment; filename=comments_{account_id}_{_dt.now().strftime('%Y%m%d')}.json"
+        "Content-Disposition": f"attachment; filename=comments_{account_id}_{now.strftime('%Y%m%d')}.json"
     })
 
 
 @app.post("/api/accounts/{account_id}/comments/import", dependencies=[Depends(verify_token)])
 async def import_comments(account_id: int, request: Request):
     """Import replies from JSON file."""
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(400, "Invalid JSON payload") from exc
+    if not isinstance(body, dict) or not isinstance(body.get("comments", []), list):
+        raise HTTPException(400, "Expected JSON object with 'comments' list")
+
     items = body.get("comments", [])
     updated = 0
     skipped = 0
     for item in items:
-        reply = item.get("reply_text", "").strip()
-        if not reply:
+        if not isinstance(item, dict):
             skipped += 1
             continue
+        reply = (item.get("reply_text") or "").strip()
         cid = item.get("platform_comment_id")
-        if not cid:
+        if not reply or not cid:
             skipped += 1
             continue
-        # Find comment in DB
-        comments = db.get_comments(account_id, limit=1)
-        from database import get_db
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT id FROM comments WHERE account_id = ? AND platform_comment_id = ?",
-                (account_id, cid)
-            ).fetchone()
-            if row:
-                db.update_comment(row[0], {"reply_text": reply, "reply_status": "edited"})
-                updated += 1
-            else:
-                skipped += 1
+        existing = db.find_comment_by_platform_id(account_id, str(cid))
+        if existing:
+            db.update_comment(existing["id"], {"reply_text": reply, "reply_status": "edited"})
+            updated += 1
+        else:
+            skipped += 1
     return {"ok": True, "updated": updated, "skipped": skipped}
 
 

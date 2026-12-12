@@ -116,19 +116,19 @@ fi
 MATCH=$(echo "$ACCOUNTS" | python3 -c "
 import sys, json
 
-query = '''${ACCOUNT_QUERY}'''.lower()
+query = sys.argv[1].lower()
 accounts = json.load(sys.stdin)
 matches = [a for a in accounts if query in a['name'].lower()]
 
 if len(matches) == 0:
-    print('ERROR:No account matching \"${ACCOUNT_QUERY}\"')
+    print(f'ERROR:No account matching \"{sys.argv[1]}\"')
     print('Available:', ', '.join(a['name'] for a in accounts))
 elif len(matches) > 1:
     print('ERROR:Multiple matches: ' + ', '.join(f\"{a['name']} (ID:{a['id']})\" for a in matches))
 else:
     a = matches[0]
     print(f\"{a['id']}|{a['name']}|{a['type']}\")
-" 2>/dev/null)
+" "$ACCOUNT_QUERY" 2>/dev/null)
 
 if [[ "$MATCH" == ERROR:* ]]; then
     echo -e "${RED}${MATCH#ERROR:}${NC}"
@@ -184,7 +184,7 @@ for i in "${!VIDEO_FILES[@]}"; do
         -X POST
         -H "Authorization: Bearer ${TOKEN}"
         -F "files=@${VIDEO_FILE}"
-        -F "video_type=${VIDEO_TYPE}"
+        --form-string "video_type=${VIDEO_TYPE}"
     )
 
     EXTRAS=""

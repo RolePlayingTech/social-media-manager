@@ -8,8 +8,6 @@ Run:  python3 generate_film_comments.py [--dry-run] [--account-id N] [--limit N]
 
 import argparse
 import re
-import sys
-import sqlite3
 from collections import defaultdict
 from random import Random
 
@@ -73,6 +71,7 @@ TOPIC_NAMES = {
     "zegota": "Żegota",
     "zhenghe": "Zheng He",
     "zlotywiek": "polski Złoty Wiek",
+    "zloto": "historia złota",
     "zloty": "historia złota",
     "kadawerowy": "synod kadawerowy",
     "varosha": "Varosha",
@@ -282,7 +281,7 @@ def main():
         ).fetchall()
     for r in rows:
         v = dict(r)
-        if args.account_id and v["account_id"] != args.account_id:
+        if args.account_id is not None and v["account_id"] != args.account_id:
             continue
         acc = accounts.get(v["account_id"])
         if not acc:
@@ -308,7 +307,8 @@ def main():
 
     for v, platform, field in work:
         prefix = filename_prefix(v["filename"])
-        rng = Random(f"{v['id']}_{platform}".__hash__())
+        # Deterministic across Python runs (Random(str) hashes via SHA-512, unlike salted hash())
+        rng = Random(f"{v['id']}_{platform}")
 
         source_url = None
         if v.get("source_film_id"):

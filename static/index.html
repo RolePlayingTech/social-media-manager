@@ -6,7 +6,7 @@
     <title>Social Media Manager</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/social-admin-v2/static/css/style.css">
+    <link rel="stylesheet" href="static/css/style.css">
 </head>
 <body>
     <!-- Login Screen -->
@@ -14,7 +14,7 @@
         <div class="login-box">
             <h1>Social Media Manager</h1>
             <p>Panel zarządzania kontami</p>
-            <input type="password" id="login-password" placeholder="Hasło" autocomplete="off">
+            <input type="password" id="login-password" placeholder="Hasło" autocomplete="current-password">
             <button onclick="doLogin()">Zaloguj</button>
             <div class="login-error" id="login-error"></div>
         </div>
@@ -22,6 +22,7 @@
 
     <!-- Main App -->
     <div class="app" id="app" style="display:none">
+        <button class="mobile-menu-btn" id="mobile-menu-btn" onclick="toggleMobileSidebar()" aria-label="Menu">&#9776;</button>
         <!-- Sidebar -->
         <div class="sidebar" id="sidebar">
             <div class="sidebar-header">
@@ -31,6 +32,7 @@
             <div id="sidebar-accounts"></div>
             <div class="sidebar-footer">
                 <button class="btn-add-account" onclick="showAddAccountModal()">+ Dodaj konto</button>
+                <button class="btn-logout" onclick="doLogout()">Wyloguj</button>
             </div>
         </div>
 
@@ -66,6 +68,6 @@
         <span id="publish-bar-text">Publikowanie...</span>
     </div>
 
-    <script src="/social-admin-v2/static/js/app.js"></script>
+    <script src="static/js/app.js"></script>
 </body>
 </html>

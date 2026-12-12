@@ -1,4 +1,4 @@
-name: Queue regression tests
+name: CI & Regression Tests
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  interleave-tests:
+  test-and-lint:
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -19,5 +19,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run queue regression tests
+      - name: Install dependencies and ruff
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt ruff
+      - name: Lint Python with ruff
+        run: ruff check .
+      - name: Run full test suite
         run: python -m unittest discover -s tests -v
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+      - name: Check frontend JS syntax
+        run: node --check static/js/app.js

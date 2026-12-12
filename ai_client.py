@@ -3,8 +3,9 @@ Social Media Manager - AI Client
 Generates comment replies using Claude, GPT, or Gemini.
 """
 
-import httpx
 import logging
+
+import httpx
 
 logger = logging.getLogger("ai_client")
 
@@ -42,23 +43,43 @@ Tytuł: {video_title}
 Opis: {video_description[:500] if video_description else '(brak opisu)'}"""
 
 
+def _parse_json_response(resp: httpx.Response, provider_label: str) -> dict:
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        snippet = (resp.text or "")[:200]
+        raise RuntimeError(
+            f"{provider_label}: HTTP {resp.status_code} non-JSON response: {snippet}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{provider_label}: unexpected JSON payload (HTTP {resp.status_code})")
+    if "error" in data:
+        err = data["error"]
+        msg = err.get("message", err) if isinstance(err, dict) else err
+        raise RuntimeError(f"{provider_label}: {msg}")
+    if resp.status_code >= 400:
+        raise RuntimeError(f"{provider_label}: HTTP {resp.status_code}")
+    return data
+
+
+def _call_provider(provider: str, api_key: str, model: str, system: str, user: str) -> str:
+    if provider == "anthropic":
+        return _call_anthropic(api_key, model, system, user)
+    if provider == "openai":
+        return _call_openai(api_key, model, system, user)
+    if provider == "google":
+        return _call_google(api_key, model, system, user)
+    raise ValueError(f"Unknown AI provider: {provider}")
+
+
 def generate_reply(provider: str, api_key: str, model: str,
                    video_title: str, video_description: str,
                    comment_text: str, commenter_name: str,
                    tone: str) -> str:
     """Generate a reply to a comment using the configured AI provider."""
-
     system_prompt = build_system_prompt(tone, video_title, video_description)
     user_prompt = f"Komentarz od {commenter_name}:\n\"{comment_text}\"\n\nNapisz odpowiedź:"
-
-    if provider == "anthropic":
-        return _call_anthropic(api_key, model, system_prompt, user_prompt)
-    elif provider == "openai":
-        return _call_openai(api_key, model, system_prompt, user_prompt)
-    elif provider == "google":
-        return _call_google(api_key, model, system_prompt, user_prompt)
-    else:
-        raise ValueError(f"Unknown AI provider: {provider}")
+    return _call_provider(provider, api_key, model, system_prompt, user_prompt)
 
 
 def _call_anthropic(api_key: str, model: str, system: str, user: str) -> str:
@@ -73,10 +94,12 @@ def _call_anthropic(api_key: str, model: str, system: str, user: str) -> str:
             "system": system,
             "messages": [{"role": "user", "content": user}],
         })
-        data = resp.json()
-        if "error" in data:
-            raise RuntimeError(f"Anthropic: {data['error'].get('message', data['error'])}")
-        return data["content"][0]["text"].strip()
+        data = _parse_json_response(resp, "Anthropic")
+        content = data.get("content") or []
+        texts = [block.get("text", "") for block in content if isinstance(block, dict) and block.get("text")]
+        if not texts:
+            raise RuntimeError("Anthropic: empty response content")
+        return "\n".join(texts).strip()
 
 
 def _call_openai(api_key: str, model: str, system: str, user: str) -> str:
@@ -92,28 +115,40 @@ def _call_openai(api_key: str, model: str, system: str, user: str) -> str:
                 {"role": "user", "content": user},
             ],
         })
-        data = resp.json()
-        if "error" in data:
-            raise RuntimeError(f"OpenAI: {data['error'].get('message', data['error'])}")
-        return data["choices"][0]["message"]["content"].strip()
+        data = _parse_json_response(resp, "OpenAI")
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("OpenAI: empty choices list")
+        text = ((choices[0] or {}).get("message") or {}).get("content") or ""
+        if not text.strip():
+            raise RuntimeError("OpenAI: empty response content")
+        return text.strip()
 
 
 def _call_google(api_key: str, model: str, system: str, user: str) -> str:
     with httpx.Client(timeout=60) as client:
         resp = client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            params={"key": api_key},
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
             json={
                 "system_instruction": {"parts": [{"text": system}]},
                 "contents": [{"parts": [{"text": user}]}],
                 "generationConfig": {"maxOutputTokens": 300},
             },
         )
-        data = resp.json()
-        if "error" in data:
-            raise RuntimeError(f"Google: {data['error'].get('message', data['error'])}")
-        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        data = _parse_json_response(resp, "Google")
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise RuntimeError("Google: no candidates returned (possible safety filter block)")
+        parts = ((candidates[0] or {}).get("content") or {}).get("parts") or []
+        texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+        if not texts:
+            finish = (candidates[0] or {}).get("finishReason", "unknown")
+            raise RuntimeError(f"Google: empty candidate content (finishReason={finish})")
+        return "\n".join(texts).strip()
 
 
 def build_film_comment_prompt(reel_title: str, reel_caption: str,
@@ -155,14 +190,7 @@ def generate_film_comment(provider: str, api_key: str, model: str,
     system, user = build_film_comment_prompt(
         reel_title, reel_caption, film_title, film_description, film_url, custom_template
     )
-    if provider == "anthropic":
-        return _call_anthropic(api_key, model, system, user)
-    elif provider == "openai":
-        return _call_openai(api_key, model, system, user)
-    elif provider == "google":
-        return _call_google(api_key, model, system, user)
-    else:
-        raise ValueError(f"Unknown AI provider: {provider}")
+    return _call_provider(provider, api_key, model, system, user)
 
 
 # Available models per provider

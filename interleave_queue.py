@@ -83,7 +83,7 @@ def main():
 
     by_account = defaultdict(list)
     for r in rows:
-        if args.account_id and r["account_id"] != args.account_id:
+        if args.account_id is not None and r["account_id"] != args.account_id:
             continue
         by_account[r["account_id"]].append(dict(r))
 

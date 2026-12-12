@@ -5,12 +5,14 @@ identify the LONG-form films (>= 5 min) and cache them to long_videos_cache.json
 Run:  python3 fetch_long_videos.py
 """
 
-import httpx
 import json
 import logging
-import sys
+import os
+import re
 import time
 from pathlib import Path
+
+import httpx
 
 import database as db
 
@@ -23,6 +25,14 @@ GRAPH = "https://graph.facebook.com/v21.0"
 LONG_VIDEO_MIN_SECONDS = 300  # >= 5 minutes is "long"
 
 
+def _safe_json(resp: httpx.Response) -> dict:
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {"data": data}
+    except ValueError:
+        return {"error": f"HTTP {resp.status_code} non-JSON response: {(resp.text or '')[:200]}"}
+
+
 def fetch_fb_page_videos(account: dict) -> list:
     """Return all videos from a FB page with full metadata."""
     out = []
@@ -30,7 +40,7 @@ def fetch_fb_page_videos(account: dict) -> list:
         pt_resp = client.get(f"{GRAPH}/{account['fb_page_id']}", params={
             "access_token": account["fb_access_token"], "fields": "access_token",
         })
-        page_token = pt_resp.json().get("access_token", account["fb_access_token"])
+        page_token = _safe_json(pt_resp).get("access_token") or account["fb_access_token"]
 
         url = f"{GRAPH}/{account['fb_page_id']}/videos"
         params = {
@@ -42,7 +52,7 @@ def fetch_fb_page_videos(account: dict) -> list:
         while url:
             page += 1
             resp = client.get(url, params=params if page == 1 else None)
-            data = resp.json()
+            data = _safe_json(resp)
             if "error" in data:
                 log.error(f"FB error: {data['error']}")
                 break
@@ -74,16 +84,19 @@ def fetch_yt_channel_videos(account: dict) -> list:
 
     out = []
     with httpx.Client(timeout=60) as client:
-        # Get uploads playlist id
+        headers = {"Authorization": f"Bearer {access_token}"}
         ch_resp = client.get("https://www.googleapis.com/youtube/v3/channels", params={
             "part": "contentDetails", "mine": "true",
-        }, headers={"Authorization": f"Bearer {access_token}"})
-        items = ch_resp.json().get("items", [])
+        }, headers=headers)
+        ch_data = _safe_json(ch_resp)
+        if "error" in ch_data:
+            log.error(f"YT channel error: {ch_data['error']}")
+            return []
+        items = ch_data.get("items", [])
         if not items:
             return []
         uploads_pid = items[0]["contentDetails"]["relatedPlaylists"]["uploads"]
 
-        # Page through playlistItems to get video IDs
         page_token = None
         video_ids = []
         for _ in range(50):
@@ -92,10 +105,14 @@ def fetch_yt_channel_videos(account: dict) -> list:
             }
             if page_token:
                 params["pageToken"] = page_token
-            resp = client.get("https://www.googleapis.com/youtube/v3/playlistItems",
-                              params=params,
-                              headers={"Authorization": f"Bearer {access_token}"})
-            data = resp.json()
+            resp = client.get(
+                "https://www.googleapis.com/youtube/v3/playlistItems",
+                params=params, headers=headers,
+            )
+            data = _safe_json(resp)
+            if "error" in data:
+                log.error(f"YT playlistItems error: {data['error']}")
+                break
             for it in data.get("items", []):
                 video_ids.append(it["contentDetails"]["videoId"])
             page_token = data.get("nextPageToken")
@@ -104,14 +121,17 @@ def fetch_yt_channel_videos(account: dict) -> list:
 
         log.info(f"  YT video IDs collected: {len(video_ids)}")
 
-        # Fetch metadata in batches of 50
         for i in range(0, len(video_ids), 50):
-            batch = video_ids[i:i+50]
+            batch = video_ids[i:i + 50]
             resp = client.get("https://www.googleapis.com/youtube/v3/videos", params={
                 "part": "snippet,contentDetails",
                 "id": ",".join(batch),
-            }, headers={"Authorization": f"Bearer {access_token}"})
-            for it in resp.json().get("items", []):
+            }, headers=headers)
+            vdata = _safe_json(resp)
+            if "error" in vdata:
+                log.error(f"YT videos batch error: {vdata['error']}")
+                continue
+            for it in vdata.get("items", []):
                 snippet = it.get("snippet", {})
                 cd = it.get("contentDetails", {})
                 out.append({
@@ -127,13 +147,12 @@ def fetch_yt_channel_videos(account: dict) -> list:
 
 
 def parse_iso_duration(iso: str) -> int:
-    """Convert ISO 8601 duration like 'PT15M30S' to seconds."""
-    import re
-    m = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso or "")
+    """Convert ISO 8601 duration like 'PT15M30S' or 'P1DT2H' to seconds."""
+    m = re.match(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", iso or "")
     if not m:
         return 0
-    h, mn, s = (int(x) if x else 0 for x in m.groups())
-    return h * 3600 + mn * 60 + s
+    d, h, mn, s = (int(x) if x else 0 for x in m.groups())
+    return d * 86400 + h * 3600 + mn * 60 + s
 
 
 def is_long_fb(v: dict) -> bool:
@@ -154,7 +173,7 @@ def main():
 
     for acc in accounts:
         if acc.get("fb_page_id") and acc.get("fb_access_token"):
-            log.info(f"Fetching FB videos for account {acc['id']} ({acc['name']})…")
+            log.info(f"Fetching FB videos for account {acc['id']} ({acc['name']})...")
             try:
                 videos = fetch_fb_page_videos(acc)
                 long_videos = [v for v in videos if is_long_fb(v)]
@@ -167,7 +186,7 @@ def main():
                 log.error(f"  Error: {e}")
 
         if acc.get("yt_channel_id") and acc.get("yt_refresh_token"):
-            log.info(f"Fetching YT videos for account {acc['id']} ({acc['name']})…")
+            log.info(f"Fetching YT videos for account {acc['id']} ({acc['name']})...")
             try:
                 videos = fetch_yt_channel_videos(acc)
                 long_videos = [v for v in videos if is_long_yt(v)]
@@ -180,7 +199,9 @@ def main():
                 log.error(f"  Error: {e}")
 
     cache["fetched_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=2))
+    tmp_path = CACHE_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, CACHE_PATH)
     log.info(f"Saved cache to {CACHE_PATH}")
     log.info(f"FB long films: {sum(len(v['long']) for v in cache['fb_pages'].values())}")
     log.info(f"YT long films: {sum(len(v['long']) for v in cache['yt_channels'].values())}")

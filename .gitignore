@@ -1,6 +1,8 @@
 # Secrets & credentials
 .env
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.db
 
 # Runtime data
@@ -10,6 +12,8 @@ __pycache__/
 *.pyc
 *.pz
 long_videos_cache.json
+.ruff_cache/
+.pytest_cache/
 
 # Backups
 *.bak

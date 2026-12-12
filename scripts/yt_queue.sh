@@ -28,7 +28,7 @@ APP_DIR="$(dirname "$SCRIPT_DIR")"
 API_BASE="http://127.0.0.1:8902"
 
 if [ -z "${SMM_API_TOKEN:-}" ] && [ -f "${APP_DIR}/.env" ]; then
-    SMM_API_TOKEN=$(grep -E '^SMM_API_TOKEN=' "${APP_DIR}/.env" | cut -d'=' -f2-)
+    SMM_API_TOKEN=$(grep -E '^SMM_API_TOKEN=' "${APP_DIR}/.env" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/" || true)
 fi
 API_TOKEN="${SMM_API_TOKEN:?Could not find SMM_API_TOKEN (set it or check .env)}"
 
@@ -130,6 +130,7 @@ for video in "${VIDEOS[@]}"; do
 
     title_file="${SOURCE_DIR%/}/${slug}_title.txt"
     caption_file="${SOURCE_DIR%/}/${base}.txt"
+    srt_file="${SOURCE_DIR%/}/${base}.srt"
 
     title=""
     if [ -f "$title_file" ]; then
@@ -147,12 +148,15 @@ for video in "${VIDEOS[@]}"; do
         -s -X POST
         -H "Authorization: Bearer ${API_TOKEN}"
         -F "file=@${video}"
-        -F "video_type=short"
-        -F "yt_title=${title}"
-        -F "title=${title}"
+        --form-string "video_type=short"
+        --form-string "yt_title=${title}"
+        --form-string "title=${title}"
     )
     if [ -f "$caption_file" ]; then
         CURL_ARGS+=(-F "yt_description=<${caption_file}" -F "caption=<${caption_file}")
+    fi
+    if [ -f "$srt_file" ]; then
+        CURL_ARGS+=(-F "subtitle=@${srt_file}")
     fi
 
     RESPONSE=$(curl "${CURL_ARGS[@]}" "${API_BASE}/api/accounts/${ACCOUNT_ID}/videos/upload" 2>&1 || true)
