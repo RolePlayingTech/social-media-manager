@@ -2090,7 +2090,7 @@ def send_comment_reply(comment_id: int):
         raise
     except Exception as e:
         db.update_comment(comment_id, {"reply_status": "failed", "reply_error": str(e)})
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, str(e)) from e
 
 
 @app.post("/api/accounts/{account_id}/comments/send-all", dependencies=[Depends(verify_token)])

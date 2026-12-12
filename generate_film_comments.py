@@ -13,7 +13,6 @@ from random import Random
 
 import database as db
 
-
 PAGE_PROFILES = {
     1: "https://www.facebook.com/1026165970576023",  # Świadek Dziejów
     2: "https://www.facebook.com/966442296563024",   # Świadek Jutra
