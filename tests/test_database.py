@@ -186,6 +186,110 @@ class DatabaseTests(unittest.TestCase):
         })
         self.assertEqual(db.count_stories_today(acc["id"], "Europe/Warsaw"), 1)
 
+    def test_legacy_schema_migration_expands_check_constraints_without_data_loss(self):
+        """Existing DBs with 2-platform accounts CHECK and 3-platform comments CHECK migrate cleanly."""
+        import sqlite3
+
+        legacy_path = os.path.join(self._tmpdir.name, "legacy.sqlite3")
+        conn = sqlite3.connect(legacy_path)
+        conn.executescript("""
+            CREATE TABLE accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL CHECK(type IN ('instagram_facebook', 'youtube')),
+                fb_access_token TEXT,
+                ig_username TEXT,
+                active INTEGER DEFAULT 1,
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL UNIQUE REFERENCES accounts(id) ON DELETE CASCADE,
+                day_of_week TEXT DEFAULT '*',
+                publish_times TEXT DEFAULT '["09:00"]',
+                max_per_day INTEGER DEFAULT 1,
+                enabled INTEGER DEFAULT 1
+            );
+            CREATE TABLE videos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                filename TEXT NOT NULL,
+                title TEXT DEFAULT '',
+                caption TEXT DEFAULT '',
+                video_type TEXT DEFAULT 'reel' CHECK(video_type IN ('reel', 'story', 'short', 'video')),
+                queue_position INTEGER DEFAULT 0,
+                status TEXT DEFAULT 'queued',
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE TABLE comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                platform TEXT NOT NULL CHECK(platform IN ('youtube', 'instagram', 'facebook')),
+                platform_comment_id TEXT NOT NULL,
+                comment_text TEXT NOT NULL,
+                UNIQUE(account_id, platform, platform_comment_id)
+            );
+            INSERT INTO accounts (name, type, fb_access_token, ig_username)
+            VALUES ('Legacy IG', 'instagram_facebook', 'legacy_tok', 'legacy_user');
+            INSERT INTO schedules (account_id) VALUES (1);
+            INSERT INTO videos (account_id, filename, title) VALUES (1, 'old.mp4', 'Old Video');
+            INSERT INTO comments (account_id, platform, platform_comment_id, comment_text)
+            VALUES (1, 'instagram', 'ig_old_1', 'Legacy comment');
+        """)
+        conn.commit()
+        conn.close()
+
+        db.DB_PATH = legacy_path
+        db.init_db()
+
+        # Legacy data must still be intact
+        legacy_acc = db.get_account(1)
+        self.assertIsNotNone(legacy_acc)
+        self.assertEqual(legacy_acc["name"], "Legacy IG")
+        self.assertEqual(legacy_acc["fb_access_token"], "legacy_tok")
+        self.assertEqual(len(db.get_videos(1)), 1)
+        self.assertEqual(len(db.get_comments(1, "all")), 1)
+
+        # New platform accounts and comments must now be accepted
+        tt = db.create_account({
+            "name": "TT Channel", "type": "tiktok",
+            "tt_client_key": "k", "tt_privacy_level": "SELF_ONLY",
+        })
+        li = db.create_account({
+            "name": "LI Page", "type": "linkedin",
+            "li_organization_urn": "urn:li:organization:99", "li_visibility": "PUBLIC",
+        })
+        x_acc = db.create_account({
+            "name": "X Handle", "type": "x",
+            "x_client_id": "xcid", "x_long_posts": True,
+        })
+        self.assertEqual(tt["tt_privacy_level"], "SELF_ONLY")
+        self.assertEqual(li["li_organization_urn"], "urn:li:organization:99")
+        self.assertEqual(x_acc["x_long_posts"], 1)
+
+        for acc_obj, plat in ((tt, "tiktok"), (li, "linkedin"), (x_acc, "x")):
+            c = db.upsert_comment({
+                "account_id": acc_obj["id"], "platform": plat,
+                "platform_comment_id": f"{plat}_c1", "comment_text": f"Hello {plat}",
+            })
+            self.assertEqual(c["platform"], plat)
+
+    def test_tiktok_linkedin_x_video_fields(self):
+        tt = db.create_account({"name": "TT", "type": "tiktok"})
+        v = db.add_video({
+            "account_id": tt["id"], "filename": "clip.mp4",
+            "video_type": "video", "tt_privacy_level": "MUTUAL_FOLLOW_FRIENDS",
+        })
+        self.assertEqual(v["tt_privacy_level"], "MUTUAL_FOLLOW_FRIENDS")
+        updated = db.update_video(v["id"], {
+            "tt_publish_id": "pub_1", "tt_video_id": "vid_1", "tt_url": "https://www.tiktok.com/@u/video/1",
+            "li_video_urn": "urn:li:video:1", "li_post_urn": "urn:li:share:1", "li_url": "https://linkedin.com/feed/update/1/",
+            "x_media_id": "m_1", "x_tweet_id": "tw_1", "x_url": "https://x.com/u/status/tw_1",
+        })
+        self.assertEqual(updated["tt_video_id"], "vid_1")
+        self.assertEqual(updated["li_post_urn"], "urn:li:share:1")
+        self.assertEqual(updated["x_tweet_id"], "tw_1")
+
 
 if __name__ == "__main__":
     unittest.main()

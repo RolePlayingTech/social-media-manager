@@ -273,6 +273,298 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(len(video_calls), 1)
         self.assertEqual(set(video_calls[0].split(",")), {"v1", "v2"})
 
+    def test_compute_tiktok_chunks_boundaries(self):
+        mb = 1024 * 1024
+        # Small files (<= 64 MB): single chunk
+        self.assertEqual(publisher._compute_tiktok_chunks(5 * mb), (5 * mb, 1))
+        self.assertEqual(publisher._compute_tiktok_chunks(64 * mb), (64 * mb, 1))
+        # Exact multiple above 64 MB
+        self.assertEqual(publisher._compute_tiktok_chunks(70 * mb), (10 * mb, 7))
+        # Trailing remainder absorbed into last chunk (75 MB -> 7 chunks of 10MB, final chunk 15MB)
+        self.assertEqual(publisher._compute_tiktok_chunks(75 * mb), (10 * mb, 7))
+
+    def test_publish_to_tiktok_token_rotation_and_privacy_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "tt.mp4")
+            with open(vid, "wb") as f:
+                f.write(b"T" * 2048)
+
+            put_headers = []
+            init_payloads = []
+            poll_count = {"n": 0}
+
+            class FakeClient:
+                def __init__(self, *a, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def post(self, url, **kw):
+                    if "oauth/token" in url:
+                        return _mock_response(200, {
+                            "access_token": "NEW_TT_ACC",
+                            "refresh_token": "NEW_TT_REF",
+                        })
+                    if "creator_info/query" in url:
+                        # Unaudited app only permits SELF_ONLY
+                        return _mock_response(200, {
+                            "data": {"privacy_level_options": ["SELF_ONLY"]},
+                            "error": {"code": "ok"},
+                        })
+                    if "video/init" in url:
+                        init_payloads.append(kw["json"])
+                        return _mock_response(200, {
+                            "data": {
+                                "publish_id": "v_pub_123",
+                                "upload_url": "https://upload.tiktok.example/part",
+                            },
+                            "error": {"code": "ok"},
+                        })
+                    if "status/fetch" in url:
+                        poll_count["n"] += 1
+                        if poll_count["n"] == 1:
+                            return _mock_response(200, {"data": {"status": "PROCESSING_UPLOAD"}})
+                        return _mock_response(200, {
+                            "data": {
+                                "status": "PUBLISH_COMPLETE",
+                                "publicaly_available_post_id": ["74123456789"],
+                            }
+                        })
+                    return _mock_response(404, {})
+
+                def put(self, url, **kw):
+                    put_headers.append(kw["headers"])
+                    return _mock_response(201, {})
+
+            with patch.object(publisher.httpx, "Client", FakeClient), \
+                 patch.object(publisher.time, "sleep"):
+                res = publisher.publish_to_tiktok(
+                    access_token=None,
+                    client_key="ckey",
+                    client_secret="csec",
+                    refresh_token="OLD_REF",
+                    video_path=vid,
+                    title="Hello TikTok #test",
+                    privacy_level="PUBLIC_TO_EVERYONE",
+                    username="mycreator",
+                )
+
+            self.assertTrue(res["success"])
+            self.assertEqual(res["publish_id"], "v_pub_123")
+            self.assertEqual(res["video_id"], "74123456789")
+            self.assertEqual(res["url"], "https://www.tiktok.com/@mycreator/video/74123456789")
+            self.assertEqual(res["new_access_token"], "NEW_TT_ACC")
+            self.assertEqual(res["new_refresh_token"], "NEW_TT_REF")
+            # Requested PUBLIC_TO_EVERYONE fell back to allowed SELF_ONLY
+            self.assertEqual(init_payloads[0]["post_info"]["privacy_level"], "SELF_ONLY")
+            self.assertEqual(put_headers[0]["Content-Range"], "bytes 0-2047/2048")
+
+    def test_publish_to_linkedin_personal_and_organization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "li.mp4")
+            with open(vid, "wb") as f:
+                f.write(b"L" * 1024)
+
+            captured_posts = []
+            captured_headers = []
+
+            class FakeClient:
+                def __init__(self, *a, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def post(self, url, **kw):
+                    captured_headers.append(kw.get("headers", {}))
+                    if "action=initializeUpload" in url:
+                        return _mock_response(200, {
+                            "value": {
+                                "video": "urn:li:video:999",
+                                "uploadToken": "utok",
+                                "uploadInstructions": [{
+                                    "uploadUrl": "https://upload.linkedin.example/part0",
+                                    "firstByte": 0,
+                                    "lastByte": 1023,
+                                }],
+                            }
+                        })
+                    if "action=finalizeUpload" in url:
+                        return _mock_response(200, {})
+                    if url.endswith("/rest/posts"):
+                        captured_posts.append(kw["json"])
+                        return _mock_response(201, {}, headers={"x-restli-id": "urn:li:share:555"})
+                    return _mock_response(404, {})
+
+                def put(self, url, **kw):
+                    return _mock_response(200, {}, headers={"ETag": '"etag-0"'})
+
+                def get(self, url, **kw):
+                    if "/rest/videos/" in url:
+                        return _mock_response(200, {"status": "AVAILABLE"})
+                    return _mock_response(404, {})
+
+            with patch.object(publisher.httpx, "Client", FakeClient), \
+                 patch.object(publisher.time, "sleep"):
+                res = publisher.publish_to_linkedin(
+                    access_token="LI_TOK",
+                    author_urn="urn:li:organization:42",
+                    video_path=vid,
+                    commentary="Company update!",
+                    title="Quarterly Video",
+                    visibility="PUBLIC",
+                )
+
+            self.assertTrue(res["success"])
+            self.assertEqual(res["video_urn"], "urn:li:video:999")
+            self.assertEqual(res["post_urn"], "urn:li:share:555")
+            self.assertIn("urn:li:share:555", res["url"])
+            self.assertEqual(captured_posts[0]["author"], "urn:li:organization:42")
+            self.assertEqual(captured_posts[0]["content"]["media"]["id"], "urn:li:video:999")
+            self.assertEqual(captured_headers[0]["LinkedIn-Version"], publisher.LINKEDIN_API_VERSION)
+
+    def test_publish_to_x_chunked_upload_and_length_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "x.mp4")
+            with open(vid, "wb") as f:
+                f.write(b"X" * 512)
+
+            tweet_payloads = []
+
+            class FakeClient:
+                def __init__(self, *a, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def post(self, url, **kw):
+                    if "media/upload/initialize" in url:
+                        return _mock_response(202, {"data": {"id": "media_77"}})
+                    if "/append" in url:
+                        return _mock_response(204, {})
+                    if "/finalize" in url:
+                        return _mock_response(200, {
+                            "data": {"id": "media_77", "processing_info": {"state": "pending", "check_after_secs": 1}}
+                        })
+                    if url.endswith("/tweets"):
+                        tweet_payloads.append(kw["json"])
+                        return _mock_response(201, {"data": {"id": "1888888888"}})
+                    return _mock_response(404, {})
+
+                def get(self, url, **kw):
+                    if "media/upload" in url:
+                        return _mock_response(200, {"data": {"processing_info": {"state": "succeeded"}}})
+                    return _mock_response(404, {})
+
+            long_text = "A" * 400
+            with patch.object(publisher.httpx, "Client", FakeClient), \
+                 patch.object(publisher.time, "sleep"):
+                res_short = publisher.publish_to_x(
+                    access_token="X_TOK", video_path=vid, text=long_text,
+                    username="tester", long_posts=False,
+                )
+                res_long = publisher.publish_to_x(
+                    access_token="X_TOK", video_path=vid, text=long_text,
+                    username="tester", long_posts=True,
+                )
+
+            self.assertTrue(res_short["success"])
+            self.assertEqual(res_short["media_id"], "media_77")
+            self.assertEqual(res_short["tweet_id"], "1888888888")
+            self.assertEqual(res_short["url"], "https://x.com/tester/status/1888888888")
+            self.assertEqual(len(tweet_payloads[0]["text"]), 280)
+            self.assertTrue(tweet_payloads[0]["text"].endswith("..."))
+            self.assertTrue(res_long["success"])
+            self.assertEqual(len(tweet_payloads[1]["text"]), 400)
+
+    def test_linkedin_and_x_comments_and_replies(self):
+        class FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def get(self, url, **kw):
+                if "/rest/posts" in url:
+                    return _mock_response(200, {"elements": [{"id": "urn:li:share:1", "commentary": "Post 1"}]})
+                if "/rest/socialActions/" in url:
+                    return _mock_response(200, {
+                        "elements": [{
+                            "commentUrn": "urn:li:comment:10",
+                            "actor": "urn:li:person:other",
+                            "message": {"text": "Great insight!"},
+                            "created": {"time": 1700000000000},
+                        }]
+                    })
+                if "/mentions" in url:
+                    return _mock_response(200, {
+                        "data": [{
+                            "id": "tw_m1",
+                            "text": "@me awesome video!",
+                            "author_id": "u_99",
+                            "conversation_id": "tw_orig",
+                            "created_at": "2026-01-01T10:00:00Z",
+                            "public_metrics": {"like_count": 3},
+                        }],
+                        "includes": {"users": [{"id": "u_99", "username": "fan99", "name": "Fan 99"}]},
+                    })
+                return _mock_response(404, {})
+
+            def post(self, url, **kw):
+                if "/rest/socialActions/" in url:
+                    return _mock_response(201, {"id": "li_rep_1"})
+                if url.endswith("/tweets"):
+                    return _mock_response(201, {"data": {"id": "x_rep_1"}})
+                return _mock_response(404, {})
+
+        with patch.object(publisher.httpx, "Client", FakeClient):
+            li_comments = publisher.fetch_li_comments("LI_TOK", "urn:li:person:me")
+            li_rep = publisher.send_li_reply("LI_TOK", "urn:li:person:me", "urn:li:share:1", "Thanks!")
+            x_comments = publisher.fetch_x_comments("X_TOK", "u_me")
+            x_rep = publisher.send_x_reply("X_TOK", "tw_m1", "Thank you!")
+
+        self.assertEqual(len(li_comments), 1)
+        self.assertEqual(li_comments[0]["platform"], "linkedin")
+        self.assertEqual(li_comments[0]["comment_text"], "Great insight!")
+        self.assertTrue(li_rep["success"])
+
+        self.assertEqual(len(x_comments), 1)
+        self.assertEqual(x_comments[0]["platform"], "x")
+        self.assertEqual(x_comments[0]["commenter_name"], "Fan 99")
+        self.assertEqual(x_comments[0]["commenter_profile_url"], "https://x.com/fan99")
+        self.assertTrue(x_rep["success"])
+        self.assertEqual(x_rep["reply_id"], "x_rep_1")
+
+    def test_publish_video_idempotent_retry_for_tiktok_linkedin_and_x(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = os.path.join(tmp, "v.mp4")
+            with open(vid, "wb") as f:
+                f.write(b"v")
+
+            tt_acc = {"id": 1, "type": "tiktok", "tt_access_token": "tok"}
+            tt_vid = {"id": 1, "filename": "v.mp4", "tt_video_id": "tt_existing", "tt_url": "https://tt/1"}
+            with patch.object(publisher, "publish_to_tiktok") as m_tt:
+                r = publisher.publish_video(tt_acc, tt_vid, vid)
+                m_tt.assert_not_called()
+                self.assertTrue(r["tiktok"]["success"])
+
+            li_acc = {"id": 2, "type": "linkedin", "li_access_token": "tok", "li_person_urn": "urn:li:person:1"}
+            li_vid = {"id": 2, "filename": "v.mp4", "li_post_urn": "urn:li:share:1", "li_url": "https://li/1"}
+            with patch.object(publisher, "publish_to_linkedin") as m_li:
+                r = publisher.publish_video(li_acc, li_vid, vid)
+                m_li.assert_not_called()
+                self.assertTrue(r["linkedin"]["success"])
+
+            x_acc = {"id": 3, "type": "x", "x_access_token": "tok"}
+            x_vid = {"id": 3, "filename": "v.mp4", "x_tweet_id": "x_existing", "x_url": "https://x.com/i/web/status/1"}
+            with patch.object(publisher, "publish_to_x") as m_x:
+                r = publisher.publish_video(x_acc, x_vid, vid)
+                m_x.assert_not_called()
+                self.assertTrue(r["x"]["success"])
+
 
 if __name__ == "__main__":
     unittest.main()

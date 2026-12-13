@@ -83,6 +83,18 @@ def _extract_platform_results(results: dict) -> dict:
     if "youtube" in results and results["youtube"].get("success"):
         update["yt_video_id"] = results["youtube"].get("video_id")
         update["yt_url"] = results["youtube"].get("url")
+    if "tiktok" in results and results["tiktok"].get("success"):
+        update["tt_publish_id"] = results["tiktok"].get("publish_id")
+        update["tt_video_id"] = results["tiktok"].get("video_id")
+        update["tt_url"] = results["tiktok"].get("url")
+    if "linkedin" in results and results["linkedin"].get("success"):
+        update["li_video_urn"] = results["linkedin"].get("video_urn")
+        update["li_post_urn"] = results["linkedin"].get("post_urn")
+        update["li_url"] = results["linkedin"].get("url")
+    if "x" in results and results["x"].get("success"):
+        update["x_media_id"] = results["x"].get("media_id")
+        update["x_tweet_id"] = results["x"].get("tweet_id")
+        update["x_url"] = results["x"].get("url")
     if "facebook_comment" in results:
         cr = results["facebook_comment"]
         if cr.get("success"):
@@ -104,6 +116,26 @@ def _extract_platform_results(results: dict) -> dict:
     return update
 
 
+def _persist_rotated_tokens(account_id: int, results: dict) -> None:
+    """Persist rotated OAuth tokens returned by TikTok, LinkedIn, or X publishers."""
+    mapping = {
+        "tiktok": ("tt_access_token", "tt_refresh_token"),
+        "linkedin": ("li_access_token", "li_refresh_token"),
+        "x": ("x_access_token", "x_refresh_token"),
+    }
+    updates = {}
+    for platform, (acc_col, ref_col) in mapping.items():
+        res = results.get(platform)
+        if not isinstance(res, dict):
+            continue
+        if res.get("new_access_token"):
+            updates[acc_col] = res["new_access_token"]
+        if res.get("new_refresh_token"):
+            updates[ref_col] = res["new_refresh_token"]
+    if updates:
+        db.update_account(account_id, updates)
+
+
 def do_publish(account: dict, video: dict):
     """Execute the publishing process for a video."""
     video_path = os.path.join(UPLOAD_DIR, str(account["id"]), "queue", video["filename"])
@@ -122,6 +154,9 @@ def do_publish(account: dict, video: dict):
                 "error_message": "No platforms configured for publishing",
             })
             return
+
+        # Persist any rotated OAuth tokens before logging (and strip secrets from publish_log)
+        _persist_rotated_tokens(account["id"], results)
 
         # Always save any platform IDs that succeeded (enables idempotent retry on partial failures)
         update_data = _extract_platform_results(results)
@@ -175,14 +210,18 @@ def do_publish(account: dict, video: dict):
 
         db.update_video(video["id"], update_data)
 
-        # Log results per platform
+        # Log results per platform (strip rotated secrets before persisting to publish_log)
         for platform, result in results.items():
+            safe_result = {
+                k: v for k, v in result.items()
+                if k not in ("new_access_token", "new_refresh_token")
+            } if isinstance(result, dict) else result
             db.add_publish_log({
                 "video_id": video["id"],
                 "account_id": account["id"],
                 "platform": platform,
                 "status": "success" if result.get("success") else "failed",
-                "response_data": result,
+                "response_data": safe_result,
                 "error_message": result.get("error"),
             })
 

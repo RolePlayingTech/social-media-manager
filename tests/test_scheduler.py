@@ -129,6 +129,69 @@ class SchedulerTests(unittest.TestCase):
         self.assertIn(f"story_{acc['id']}_0900", job_ids)
         self.assertNotIn(f"publish_{acc['id']}_1200", job_ids)
 
+    def test_do_publish_persists_rotated_tokens_and_strips_secrets_from_logs(self):
+        cases = [
+            (
+                {"name": "TT", "type": "tiktok", "tt_access_token": "old_tt", "tt_refresh_token": "old_tt_r"},
+                "tiktok",
+                {
+                    "success": True, "publish_id": "p1", "video_id": "tt_v1",
+                    "url": "https://www.tiktok.com/@u/video/tt_v1",
+                    "new_access_token": "rot_tt_acc", "new_refresh_token": "rot_tt_ref",
+                },
+                ("tt_access_token", "rot_tt_acc", "tt_refresh_token", "rot_tt_ref"),
+                ("tt_video_id", "tt_v1"),
+            ),
+            (
+                {"name": "LI", "type": "linkedin", "li_access_token": "old_li", "li_person_urn": "urn:li:person:1"},
+                "linkedin",
+                {
+                    "success": True, "video_urn": "urn:li:video:1", "post_urn": "urn:li:share:1",
+                    "url": "https://www.linkedin.com/feed/update/urn:li:share:1/",
+                    "new_access_token": "rot_li_acc", "new_refresh_token": "rot_li_ref",
+                },
+                ("li_access_token", "rot_li_acc", "li_refresh_token", "rot_li_ref"),
+                ("li_post_urn", "urn:li:share:1"),
+            ),
+            (
+                {"name": "X", "type": "x", "x_access_token": "old_x", "x_refresh_token": "old_x_r"},
+                "x",
+                {
+                    "success": True, "media_id": "m_1", "tweet_id": "tw_1",
+                    "url": "https://x.com/u/status/tw_1",
+                    "new_access_token": "rot_x_acc", "new_refresh_token": "rot_x_ref",
+                },
+                ("x_access_token", "rot_x_acc", "x_refresh_token", "rot_x_ref"),
+                ("x_tweet_id", "tw_1"),
+            ),
+        ]
+
+        for acc_data, plat, res_payload, tok_check, vid_check in cases:
+            acc = db.create_account(acc_data)
+            qdir = os.path.join(sched.UPLOAD_DIR, str(acc["id"]), "queue")
+            os.makedirs(qdir, exist_ok=True)
+            vpath = os.path.join(qdir, "clip.mp4")
+            with open(vpath, "wb") as f:
+                f.write(b"video-bytes")
+            video = db.add_video({"account_id": acc["id"], "filename": "clip.mp4", "video_type": "video"})
+
+            with patch.object(sched.publisher, "publish_video", return_value={plat: res_payload}):
+                sched.do_publish(acc, video)
+
+            updated_vid = db.get_video(video["id"])
+            self.assertEqual(updated_vid["status"], "published")
+            self.assertEqual(updated_vid[vid_check[0]], vid_check[1])
+
+            updated_acc = db.get_account(acc["id"])
+            self.assertEqual(updated_acc[tok_check[0]], tok_check[1])
+            self.assertEqual(updated_acc[tok_check[2]], tok_check[3])
+
+            logs = db.get_publish_logs(account_id=acc["id"])
+            self.assertEqual(len(logs), 1)
+            raw_log = logs[0]["response_data"] or ""
+            self.assertNotIn(tok_check[1], raw_log)
+            self.assertNotIn(tok_check[3], raw_log)
+
 
 if __name__ == "__main__":
     unittest.main()

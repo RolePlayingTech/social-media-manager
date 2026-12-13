@@ -731,11 +731,14 @@ body {
     letter-spacing: 0.5px;
 }
 
-.platform-badge.ig { background: var(--purple); color: #fff; opacity: 0.8; }
-.platform-badge.fb { background: var(--blue); color: #fff; opacity: 0.8; }
-.platform-badge.yt { background: var(--red); color: #fff; opacity: 0.8; }
-.platform-badge.story { background: var(--yellow); color: #000; opacity: 0.8; }
-.platform-badge.trial { background: #f59e0b; color: #fff; opacity: 0.8; }
+.platform-badge.ig { background: var(--purple); color: #fff; opacity: 0.85; }
+.platform-badge.fb { background: var(--blue); color: #fff; opacity: 0.85; }
+.platform-badge.yt { background: var(--red); color: #fff; opacity: 0.85; }
+.platform-badge.tt { background: #14b8a6; color: #000; opacity: 0.9; font-weight: 600; }
+.platform-badge.li { background: #0a66c2; color: #fff; opacity: 0.9; }
+.platform-badge.x { background: #262626; color: #fff; border: 1px solid #444; opacity: 0.95; }
+.platform-badge.story { background: var(--yellow); color: #000; opacity: 0.85; }
+.platform-badge.trial { background: #f59e0b; color: #fff; opacity: 0.85; }
 .platform-badge.film-link { background: #6366f1; color: #fff; opacity: 0.85; }
 
 .platform-badge.clickable { cursor: pointer; transition: opacity 0.15s; }
@@ -843,6 +846,9 @@ body {
 }
 .copy-type-tag.yt { background: var(--red); color: #fff; }
 .copy-type-tag.igfb { background: var(--purple); color: #fff; }
+.copy-type-tag.tt { background: #14b8a6; color: #000; }
+.copy-type-tag.li { background: #0a66c2; color: #fff; }
+.copy-type-tag.x { background: #262626; color: #fff; border: 1px solid #444; }
 
 /* ── Status Badges ── */
 

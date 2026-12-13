@@ -66,10 +66,18 @@ if [ "${1:-}" = "--list" ]; then
     fi
     echo "$ACCOUNTS" | python3 -c "
 import sys, json
+LABELS = {
+    'instagram_facebook': 'IG+FB',
+    'youtube': 'YT',
+    'tiktok': 'TT',
+    'linkedin': 'LI',
+    'x': 'X',
+}
 accounts = json.load(sys.stdin)
 for a in accounts:
     q = a.get('stats', {}).get('queued', 0)
-    print(f\"  [{a['id']}] {a['name']}  ({a['type']})  — {q} queued\")
+    lbl = LABELS.get(a['type'], a['type'])
+    print(f\"  [{a['id']}] {a['name']}  ({lbl})  — {q} queued\")
 "
     exit 0
 fi
@@ -118,13 +126,16 @@ import sys, json
 
 query = sys.argv[1].lower()
 accounts = json.load(sys.stdin)
-matches = [a for a in accounts if query in a['name'].lower()]
+if sys.argv[1].isdigit():
+    matches = [a for a in accounts if str(a['id']) == sys.argv[1]]
+else:
+    matches = [a for a in accounts if query in a['name'].lower()]
 
 if len(matches) == 0:
     print(f'ERROR:No account matching \"{sys.argv[1]}\"')
-    print('Available:', ', '.join(a['name'] for a in accounts))
+    print('Available:', ', '.join(f\"{a['name']} ({a['type']}, ID:{a['id']})\" for a in accounts))
 elif len(matches) > 1:
-    print('ERROR:Multiple matches: ' + ', '.join(f\"{a['name']} (ID:{a['id']})\" for a in matches))
+    print('ERROR:Multiple matches: ' + ', '.join(f\"{a['name']} ({a['type']}, ID:{a['id']})\" for a in matches) + ' — pass numeric ID from --list.')
 else:
     a = matches[0]
     print(f\"{a['id']}|{a['name']}|{a['type']}\")

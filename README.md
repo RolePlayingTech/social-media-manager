@@ -1,31 +1,33 @@
 # Social Media Manager
 
-A self-hosted social media publishing queue manager for **Instagram**, **Facebook**, and **YouTube**. Built with FastAPI, SQLite, and a vanilla JS dashboard.
+A self-hosted social media publishing queue manager for **Instagram**, **Facebook**, **YouTube**, **TikTok**, **LinkedIn**, and **X (Twitter)**. Built with FastAPI, SQLite, and a vanilla JS dashboard.
 
 > **Looking for the full multi-workspace Brand OS & Remote MCP server?** The ideas from this early prototype evolved into [**MUMRO (`mumro.io`)**](https://mumro.io/) — combining persistent Brand Memory, a multilingual website CMS, multi-channel social queues, cohort analytics, and 38+ governed Remote MCP tools (`Prepare -> Confirm` human approval gates) — alongside the open engineering handbook at [**MUMRO Academy (`academy.mumro.io`)**](https://academy.mumro.io/).
 
 ## Features
 
-- **Multi-account support** — manage multiple Instagram+Facebook pairs and YouTube channels from one dashboard
-- **Video queue** with drag-and-drop reordering, direct position editing, cross-account copying, and estimated publish dates
+- **All 6 major platforms** — manage **Instagram**, **Facebook** (`instagram_facebook`), **YouTube** (`youtube`), **TikTok** (`tiktok`), **LinkedIn** (`linkedin`, personal profiles & company pages), and **X (Twitter)** (`x`) from one unified dashboard
+- **Video queue** with drag-and-drop reordering, direct position editing, cross-account copying across any platform, and estimated publish dates
 - **Automated scheduling** — per-account publish times, daily limits, day-of-week rules, and automatic Instagram Stories
 - **Long-form film pipeline** — upload multi-GB horizontal films with custom thumbnails, SRT/VTT captions, per-account schedules, and automatic reel-to-film comment linking
-- **Per-video platform targeting** — publish to Instagram only, Facebook only, or both, with Trial Reels support and idempotent partial-failure retries
-- **Separate captions** for Instagram and Facebook per video
-- **Comments & AI replies** — fetch comments across YouTube, Instagram, and Facebook, draft/edit/import/export replies, or generate replies using Anthropic, OpenAI, or Google Gemini
-- **YouTube OAuth2** — built-in authorization flow, no manual token management
-- **SRT subtitle upload** for YouTube and Facebook videos
+- **Platform-specific controls** — IG/FB targeting & Trial Reels, YouTube privacy & SRT captions, TikTok privacy/duet/stitch/comment controls, LinkedIn personal vs. organization URN & visibility, X standard (280 chars) vs. X Premium (25,000 chars)
+- **OAuth 2.0 + PKCE & token rotation** — built-in authorization flows for YouTube, TikTok (PKCE S256), LinkedIn, and X (PKCE S256) with automatic refresh token rotation persisted to SQLite
+- **Comments & AI replies** — fetch comments/mentions across YouTube, Instagram, Facebook, LinkedIn, and X, draft/edit/import/export replies, or generate replies using Anthropic, OpenAI, or Google Gemini
 - **Bulk upload** via SSH/HTTP scripts for batch operations
-- **Sync published content** — import your existing posts from Instagram, Facebook, and YouTube APIs
-- **Published video browser** with platform filtering and date sorting
+- **Sync published content** — import existing posts from Instagram, Facebook, YouTube, TikTok, LinkedIn, and X APIs
+- **Published video browser** with per-platform filtering and date sorting
 - **Dark minimal UI** — responsive, fast, zero frontend build dependencies, works both behind nginx (`/social-admin-v2/`) and directly on `http://127.0.0.1:8902/`
 
 ## Requirements
 
 - Python 3.11+
-- nginx (reverse proxy)
-- A Facebook App with Graph API access (for Instagram/Facebook publishing)
-- A Google Cloud project with YouTube Data API v3 enabled (for YouTube publishing)
+- nginx (reverse proxy, recommended for production HTTPS)
+- Developer app credentials for whichever platforms you connect:
+  - **Meta (Facebook/Instagram):** Facebook App with Graph API Page Access Token
+  - **YouTube:** Google Cloud project with YouTube Data API v3 OAuth 2.0
+  - **TikTok:** TikTok for Developers app with Login Kit + Content Posting API v2
+  - **LinkedIn:** LinkedIn Developer App with Sign In with LinkedIn using OpenID Connect + Share on LinkedIn (plus Community Management API for company pages)
+  - **X (Twitter):** X Developer Portal app with OAuth 2.0 (User Auth, Read & Write + Media Write)
 
 ## Quick Start
 
@@ -126,6 +128,38 @@ Open `https://yourdomain.com/social-admin-v2/` and enter the password from your 
 6. In the dashboard, go to **Settings** → paste Client ID and Client Secret → **Save**
 7. Click **Authorize with Google** → complete the consent flow
 8. Done — channel info and profile picture will load automatically
+
+### TikTok
+
+1. Go to [TikTok for Developers](https://developers.tiktok.com/) → create an app and enable **Login Kit** and **Content Posting API** (Direct Post)
+2. Add this Redirect URI:
+   ```
+   https://yourdomain.com/social-admin-v2/api/tiktok/oauth/callback
+   ```
+3. Enable scopes: `user.info.basic`, `user.info.profile`, `user.info.stats`, `video.list`, `video.publish`, `video.upload`
+4. In the dashboard, add a **TikTok** account → enter **Client Key** and **Client Secret** → **Save** → click **Autoryzuj przez TikTok**
+5. Note: unaudited TikTok apps are restricted by TikTok to `SELF_ONLY` privacy until approved (configurable per account and per video)
+
+### LinkedIn
+
+1. Go to [LinkedIn Developer Portal](https://www.linkedin.com/developers/) → create an app and add **Sign In with LinkedIn using OpenID Connect** and **Share on LinkedIn** (add **Community Management API** if posting to a Company Page)
+2. Add this Authorized redirect URL:
+   ```
+   https://yourdomain.com/social-admin-v2/api/linkedin/oauth/callback
+   ```
+3. Scopes requested: `openid`, `profile`, `w_member_social` (plus `r_organization_social`, `w_organization_social` when posting as an Organization URN)
+4. In the dashboard, add a **LinkedIn** account → enter **Client ID** and **Client Secret** (and optional `urn:li:organization:...` for a company page) → **Save** → click **Autoryzuj przez LinkedIn**
+
+### X (Twitter)
+
+1. Go to [X Developer Portal](https://developer.x.com/) → configure **User authentication settings** with **OAuth 2.0** (Read and write)
+2. Add this Callback URI:
+   ```
+   https://yourdomain.com/social-admin-v2/api/x/oauth/callback
+   ```
+3. Scopes requested: `tweet.read`, `tweet.write`, `users.read`, `media.write`, `offline.access`
+4. In the dashboard, add an **X (Twitter)** account → enter **Client ID** (and **Client Secret** if using a confidential web app) → **Save** → click **Autoryzuj przez X**
+5. Enable **X Premium** in account settings if your account supports long posts up to 25,000 characters (otherwise posts are limited to 280 characters)
 
 ## Publishing
 
@@ -228,7 +262,7 @@ The dashboard can import your already-published videos from platform APIs:
 
 1. Go to the account's **Settings** tab
 2. Click **"Sync published videos"**
-3. Videos from Instagram, Facebook, and YouTube will be imported with metadata, links, and dates
+3. Videos and posts from Instagram, Facebook, YouTube, TikTok, LinkedIn, or X will be imported with metadata, links, and dates
 
 This is useful to see your full publishing history in one place.
 
@@ -270,7 +304,13 @@ All endpoints require `Authorization: Bearer <token>` header (except `/health` a
 | GET | `/api/accounts/:id/schedule` | Get schedule |
 | PUT | `/api/accounts/:id/schedule` | Update schedule |
 | GET | `/api/youtube/oauth/start` | Start YouTube OAuth flow |
-| GET | `/api/youtube/oauth/callback` | OAuth callback (auto) |
+| GET | `/api/youtube/oauth/callback` | YouTube OAuth callback (auto) |
+| GET | `/api/tiktok/oauth/start` | Start TikTok OAuth 2.0 PKCE flow |
+| GET | `/api/tiktok/oauth/callback` | TikTok OAuth callback (auto) |
+| GET | `/api/linkedin/oauth/start` | Start LinkedIn OAuth 2.0 flow (`?include_org=true` optional) |
+| GET | `/api/linkedin/oauth/callback` | LinkedIn OAuth callback (auto) |
+| GET | `/api/x/oauth/start` | Start X OAuth 2.0 PKCE flow |
+| GET | `/api/x/oauth/callback` | X OAuth callback (auto) |
 
 ## Architecture
 
@@ -278,8 +318,8 @@ All endpoints require `Authorization: Bearer <token>` header (except `/health` a
 social-admin-v2/
 ├── api.py              # FastAPI application & endpoints
 ├── database.py         # SQLite schema & CRUD operations
-├── publisher.py        # Platform publishing (IG, FB, YouTube)
-├── scheduler.py        # APScheduler automated publishing
+├── publisher.py        # Platform publishing (IG, FB, YouTube, TikTok, LinkedIn, X)
+├── scheduler.py        # APScheduler automated publishing & token rotation persistence
 ├── static/
 │   ├── index.html      # SPA entry point
 │   ├── css/style.css   # Dark minimal theme
@@ -319,7 +359,7 @@ bash -n scripts/*.sh
 - Login attempts on `/api/login` are rate-limited per client IP against brute-force attacks
 - API responses mask stored platform credentials (`***configured***`) outside `/api/accounts/:id/tokens`
 - File uploads and media serving enforce strict path containment (`os.path.commonpath`) and streaming size limits
-- Facebook/YouTube tokens are stored in the SQLite database
+- Platform OAuth tokens (Facebook/Instagram, YouTube, TikTok, LinkedIn, X) are stored in the SQLite database; rotated refresh tokens are persisted atomically and stripped from publish logs
 - The `.gitignore` excludes `.env`, `db.sqlite3`, `uploads/`, and `app.log`
 - nginx is configured to deny access to `.py`, `.env`, `.sqlite3`, and `.log` files
 - HTTPS is required (tokens are sent in Authorization headers)
