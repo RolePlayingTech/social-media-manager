@@ -42,10 +42,16 @@ if [ "${1:-}" = "--list" ]; then
     curl -sf -H "Authorization: Bearer ${API_TOKEN}" "${API_BASE}/api/accounts" | \
         python3 -c "
 import sys, json
+LABELS = {
+    'instagram_facebook': ('IG+FB', 'reel/story'),
+    'youtube': ('YT', 'short/video'),
+    'tiktok': ('TT', 'video/short'),
+    'linkedin': ('LI', 'video'),
+    'x': ('X', 'video'),
+}
 for a in json.load(sys.stdin):
     q = a.get('stats', {}).get('queued', 0)
-    t = 'IG+FB' if a['type'] == 'instagram_facebook' else 'YT'
-    types = 'reel/story' if t == 'IG+FB' else 'short/video'
+    t, types = LABELS.get(a['type'], (a['type'], 'video'))
     print(f\"  [{a['id']}] {a['name']}  ({t})  — {q} queued  [{types}]\")
 "
     echo ""
@@ -118,26 +124,31 @@ query = re.sub(r'\s+', '', sys.argv[1].lower())
 video_type = sys.argv[2]
 accounts = json.load(sys.stdin)
 
-# Match ignoring spaces
-matches = [a for a in accounts if query in re.sub(r'\s+', '', a['name'].lower())]
+# Match by numeric account ID or name substring (ignoring spaces)
+if sys.argv[1].isdigit():
+    matches = [a for a in accounts if str(a['id']) == sys.argv[1]]
+else:
+    matches = [a for a in accounts if query in re.sub(r'\s+', '', a['name'].lower())]
 
 # If multiple matches with same name, pick by video_type
 if len(matches) > 1:
     if video_type in ('reel', 'story'):
         filtered = [a for a in matches if a['type'] == 'instagram_facebook']
-    elif video_type in ('short', 'video'):
-        filtered = [a for a in matches if a['type'] == 'youtube']
+    elif video_type == 'short':
+        filtered = [a for a in matches if a['type'] in ('youtube', 'tiktok')]
+    elif video_type == 'video':
+        filtered = [a for a in matches if a['type'] in ('youtube', 'tiktok', 'linkedin', 'x')]
     else:
         filtered = matches
     if len(filtered) == 1:
         matches = filtered
 
 if len(matches) == 0:
-    names = ', '.join(f\"{a['name']} ({a['type']})\" for a in accounts)
+    names = ', '.join(f\"{a['name']} ({a['type']}, ID:{a['id']})\" for a in accounts)
     print(f'ERROR:No account matching \"{sys.argv[1]}\". Available: {names}')
 elif len(matches) > 1:
     hits = ', '.join(f\"{a['name']} ({a['type']}, ID:{a['id']})\" for a in matches)
-    print(f'ERROR:Multiple matches: {hits}. Hint: use reel/story for IG+FB or short/video for YouTube.')
+    print(f'ERROR:Multiple matches: {hits}. Hint: pass numeric ID (from --list) or specific video_type.')
 else:
     a = matches[0]
     print(f\"{a['id']}|{a['name']}|{a['type']}\")

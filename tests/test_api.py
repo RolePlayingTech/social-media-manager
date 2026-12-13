@@ -50,7 +50,12 @@ class ApiIntegrationTests(unittest.TestCase):
     def test_health_and_auth_enforcement(self):
         r = self.client.get("/health")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json()["status"], "ok")
+        body = r.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(
+            set(body["platforms"]),
+            {"instagram", "facebook", "youtube", "tiktok", "linkedin", "x"},
+        )
 
         self.assertEqual(self.client.get("/api/accounts").status_code, 401)
         self.assertEqual(
@@ -106,7 +111,7 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(r_tok.json()["fb_access_token"], "EAA_SECRET")
 
         # Invalid account type rejected with 422
-        r_bad = self.client.post("/api/accounts", json={"name": "Bad", "type": "tiktok"}, headers=self.headers)
+        r_bad = self.client.post("/api/accounts", json={"name": "Bad", "type": "snapchat"}, headers=self.headers)
         self.assertEqual(r_bad.status_code, 422)
 
     def test_schedule_validation(self):
@@ -288,6 +293,214 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(r_ai2.status_code, 200)
         self.assertEqual(r_ai2.json()["model_name"], "gemini-2.5-pro")
         self.assertEqual(db.get_ai_settings()["api_key"], "AIza-secret")
+
+    def test_tiktok_linkedin_x_crud_masking_and_cross_copy(self):
+        with patch.object(api.sched, "reload"), \
+             patch.object(api.publisher, "fetch_tt_account_info", return_value={"tt_username": "tt_user"}), \
+             patch.object(api.publisher, "fetch_li_account_info", return_value={"li_person_urn": "urn:li:person:abc", "li_display_name": "Jane Doe"}), \
+             patch.object(api.publisher, "fetch_x_account_info", return_value={"x_user_id": "42", "x_username": "x_user"}):
+            r_tt = self.client.post("/api/accounts", json={
+                "name": "My TikTok", "type": "tiktok",
+                "tt_client_key": "tt_k", "tt_client_secret": "tt_sec", "tt_access_token": "tt_tok",
+            }, headers=self.headers)
+            r_li = self.client.post("/api/accounts", json={
+                "name": "My LinkedIn", "type": "linkedin",
+                "li_client_id": "li_cid", "li_client_secret": "li_sec", "li_access_token": "li_tok",
+                "li_organization_urn": "urn:li:organization:777",
+            }, headers=self.headers)
+            r_x = self.client.post("/api/accounts", json={
+                "name": "My X", "type": "x",
+                "x_client_id": "x_cid", "x_client_secret": "x_sec", "x_access_token": "x_tok",
+                "x_long_posts": True,
+            }, headers=self.headers)
+
+        self.assertEqual(r_tt.status_code, 200)
+        self.assertEqual(r_tt.json()["tt_access_token"], "***configured***")
+        self.assertEqual(r_tt.json()["tt_client_secret"], "***configured***")
+        self.assertEqual(r_tt.json()["tt_username"], "tt_user")
+
+        self.assertEqual(r_li.status_code, 200)
+        self.assertEqual(r_li.json()["li_access_token"], "***configured***")
+        self.assertEqual(r_li.json()["li_person_urn"], "urn:li:person:abc")
+
+        self.assertEqual(r_x.status_code, 200)
+        self.assertEqual(r_x.json()["x_access_token"], "***configured***")
+        self.assertEqual(r_x.json()["x_username"], "x_user")
+        self.assertEqual(r_x.json()["x_long_posts"], 1)
+
+        # Tokens endpoint reveals real secrets
+        self.assertEqual(self.client.get(f"/api/accounts/{r_tt.json()['id']}/tokens", headers=self.headers).json()["tt_access_token"], "tt_tok")
+        self.assertEqual(self.client.get(f"/api/accounts/{r_li.json()['id']}/tokens", headers=self.headers).json()["li_access_token"], "li_tok")
+        self.assertEqual(self.client.get(f"/api/accounts/{r_x.json()['id']}/tokens", headers=self.headers).json()["x_access_token"], "x_tok")
+
+        # Upload video to TikTok, toggle tt_privacy_level, and copy to LinkedIn and X
+        r_up = self.client.post(
+            f"/api/accounts/{r_tt.json()['id']}/videos/upload",
+            files={"file": ("clip.mp4", io.BytesIO(b"video-data"), "video/mp4")},
+            data={"caption": "Cross-platform post", "video_type": "video"},
+            headers=self.headers,
+        )
+        self.assertEqual(r_up.status_code, 200)
+        vid = r_up.json()
+
+        r_priv = self.client.put(f"/api/videos/{vid['id']}", json={"tt_privacy_level": "SELF_ONLY"}, headers=self.headers)
+        self.assertEqual(r_priv.status_code, 200)
+        self.assertEqual(r_priv.json()["tt_privacy_level"], "SELF_ONLY")
+
+        r_priv_clr = self.client.put(f"/api/videos/{vid['id']}", json={"tt_privacy_level": None}, headers=self.headers)
+        self.assertEqual(r_priv_clr.status_code, 200)
+        self.assertIsNone(r_priv_clr.json()["tt_privacy_level"])
+
+        for target_id in (r_li.json()["id"], r_x.json()["id"]):
+            r_cp = self.client.post(
+                f"/api/videos/{vid['id']}/copy",
+                json={"target_account_id": target_id},
+                headers=self.headers,
+            )
+            self.assertEqual(r_cp.status_code, 200)
+            self.assertEqual(r_cp.json()["video"]["video_type"], "video")
+
+    def test_oauth_flows_for_tiktok_linkedin_and_x(self):
+        from urllib.parse import parse_qs, urlparse
+
+        tt = db.create_account({"name": "TT", "type": "tiktok", "tt_client_key": "k1", "tt_client_secret": "s1"})
+        li = db.create_account({"name": "LI", "type": "linkedin", "li_client_id": "c1", "li_client_secret": "s2"})
+        x_acc = db.create_account({"name": "X", "type": "x", "x_client_id": "xc1", "x_client_secret": "xs1"})
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._payload = payload
+                self.status_code = status_code
+                self.text = json.dumps(payload)
+            def json(self):
+                return self._payload
+
+        class FakeAsyncClient:
+            def __init__(self, *a, **kw):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def post(self, url, **kw):
+                if "tiktok" in url:
+                    return FakeResp({"access_token": "tt_acc_new", "refresh_token": "tt_ref_new", "open_id": "oid_1"})
+                if "linkedin" in url:
+                    return FakeResp({"access_token": "li_acc_new", "refresh_token": "li_ref_new"})
+                if "oauth2/token" in url:
+                    return FakeResp({"access_token": "x_acc_new", "refresh_token": "x_ref_new"})
+                return FakeResp({}, 404)
+
+        # 1. TikTok OAuth PKCE
+        r_tt_start = self.client.get(f"/api/tiktok/oauth/start?account_id={tt['id']}", headers=self.headers)
+        self.assertEqual(r_tt_start.status_code, 200)
+        tt_qs = parse_qs(urlparse(r_tt_start.json()["url"]).query)
+        self.assertIn("code_challenge", tt_qs)
+        with patch.object(api.httpx, "AsyncClient", FakeAsyncClient), \
+             patch.object(api.publisher, "fetch_tt_account_info", return_value={"tt_username": "tt_oauth"}), \
+             patch.object(api.sched, "reload"):
+            r_tt_cb = self.client.get(
+                f"/api/tiktok/oauth/callback?code=c_tt&state={tt_qs['state'][0]}",
+                follow_redirects=False,
+            )
+        self.assertEqual(r_tt_cb.status_code, 302)
+        self.assertTrue(r_tt_cb.headers["location"].endswith("#oauth-success-tiktok"))
+        self.assertEqual(db.get_account(tt["id"])["tt_access_token"], "tt_acc_new")
+        self.assertEqual(db.get_account(tt["id"])["tt_username"], "tt_oauth")
+
+        # 2. LinkedIn OAuth (with include_org=true)
+        r_li_start = self.client.get(
+            f"/api/linkedin/oauth/start?account_id={li['id']}&include_org=true",
+            headers=self.headers,
+        )
+        self.assertEqual(r_li_start.status_code, 200)
+        li_qs = parse_qs(urlparse(r_li_start.json()["url"]).query)
+        self.assertIn("w_organization_social", li_qs["scope"][0])
+        with patch.object(api.httpx, "AsyncClient", FakeAsyncClient), \
+             patch.object(api.publisher, "fetch_li_account_info", return_value={"li_person_urn": "urn:li:person:9"}), \
+             patch.object(api.sched, "reload"):
+            r_li_cb = self.client.get(
+                f"/api/linkedin/oauth/callback?code=c_li&state={li_qs['state'][0]}",
+                follow_redirects=False,
+            )
+        self.assertEqual(r_li_cb.status_code, 302)
+        self.assertTrue(r_li_cb.headers["location"].endswith("#oauth-success-linkedin"))
+        self.assertEqual(db.get_account(li["id"])["li_person_urn"], "urn:li:person:9")
+
+        # 3. X OAuth PKCE
+        r_x_start = self.client.get(f"/api/x/oauth/start?account_id={x_acc['id']}", headers=self.headers)
+        self.assertEqual(r_x_start.status_code, 200)
+        x_qs = parse_qs(urlparse(r_x_start.json()["url"]).query)
+        self.assertIn("code_challenge", x_qs)
+        with patch.object(api.httpx, "AsyncClient", FakeAsyncClient), \
+             patch.object(api.publisher, "fetch_x_account_info", return_value={"x_user_id": "900", "x_username": "x_oauth"}), \
+             patch.object(api.sched, "reload"):
+            r_x_cb = self.client.get(
+                f"/api/x/oauth/callback?code=c_x&state={x_qs['state'][0]}",
+                follow_redirects=False,
+            )
+        self.assertEqual(r_x_cb.status_code, 302)
+        self.assertTrue(r_x_cb.headers["location"].endswith("#oauth-success-x"))
+        self.assertEqual(db.get_account(x_acc["id"])["x_username"], "x_oauth")
+
+    def test_sync_published_tiktok_linkedin_and_x(self):
+        tt = db.create_account({"name": "TT", "type": "tiktok", "tt_access_token": "tok"})
+        li = db.create_account({"name": "LI", "type": "linkedin", "li_access_token": "tok", "li_person_urn": "urn:li:person:1"})
+        x_acc = db.create_account({"name": "X", "type": "x", "x_access_token": "tok", "x_user_id": "55", "x_username": "xuser"})
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._payload = payload
+                self.status_code = status_code
+                self.text = json.dumps(payload)
+            def json(self):
+                return self._payload
+
+        class FakeSyncClient:
+            def __init__(self, *a, **kw):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def post(self, url, **kw):
+                return FakeResp({
+                    "data": {
+                        "videos": [{
+                            "id": "tt_99", "title": "TT Vid", "video_description": "Desc",
+                            "create_time": 1700000000, "share_url": "https://www.tiktok.com/@u/video/99", "duration": 15,
+                        }],
+                        "has_more": False,
+                    },
+                    "error": {"code": "ok"},
+                })
+            async def get(self, url, **kw):
+                if "/rest/posts" in url:
+                    return FakeResp({
+                        "elements": [{
+                            "id": "urn:li:share:88", "commentary": "LI Post", "publishedAt": 1700000000000,
+                            "content": {"media": {"id": "urn:li:video:88"}},
+                        }]
+                    })
+                if "/users/55/tweets" in url:
+                    return FakeResp({
+                        "data": [{"id": "tw_77", "text": "Hello X!", "created_at": "2026-01-01T12:00:00Z"}]
+                    })
+                return FakeResp({}, 404)
+
+        with patch.object(api.httpx, "AsyncClient", FakeSyncClient):
+            r_tt = self.client.post(f"/api/accounts/{tt['id']}/sync-published", headers=self.headers)
+            r_tt_dup = self.client.post(f"/api/accounts/{tt['id']}/sync-published", headers=self.headers)
+            r_li = self.client.post(f"/api/accounts/{li['id']}/sync-published", headers=self.headers)
+            r_x = self.client.post(f"/api/accounts/{x_acc['id']}/sync-published", headers=self.headers)
+
+        self.assertEqual(r_tt.json()["synced"], 1)
+        self.assertEqual(r_tt_dup.json()["synced"], 0)
+        self.assertEqual(r_li.json()["synced"], 1)
+        self.assertEqual(r_x.json()["synced"], 1)
+        self.assertEqual(db.get_videos(tt["id"])[0]["tt_video_id"], "tt_99")
+        self.assertEqual(db.get_videos(li["id"])[0]["li_post_urn"], "urn:li:share:88")
+        self.assertEqual(db.get_videos(x_acc["id"])[0]["x_tweet_id"], "tw_77")
 
 
 if __name__ == "__main__":

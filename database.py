@@ -1,6 +1,7 @@
 """
 Social Media Manager - Database Layer
-SQLite database with schema for accounts, videos, schedules, films, comments, and publish logs.
+SQLite database with schema for accounts (IG/FB, YouTube, TikTok, LinkedIn, X),
+videos, schedules, films, comments, and publish logs.
 """
 
 import json
@@ -15,7 +16,114 @@ DB_PATH = os.environ.get(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "db.sqlite3"),
 )
 
+VALID_ACCOUNT_TYPES = ("instagram_facebook", "youtube", "tiktok", "linkedin", "x")
+VALID_COMMENT_PLATFORMS = ("youtube", "instagram", "facebook", "tiktok", "linkedin", "x")
 VALID_FILM_PLATFORMS = ("fb", "yt")
+
+_ACCOUNTS_TABLE_DDL = """
+CREATE TABLE {table_name} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('instagram_facebook', 'youtube', 'tiktok', 'linkedin', 'x')),
+    -- Instagram/Facebook fields
+    fb_page_id TEXT,
+    fb_page_name TEXT,
+    fb_access_token TEXT,
+    ig_user_id TEXT,
+    ig_username TEXT,
+    ig_profile_pic TEXT,
+    ig_followers INTEGER DEFAULT 0,
+    ig_media_count INTEGER DEFAULT 0,
+    fb_followers INTEGER DEFAULT 0,
+    -- YouTube fields
+    yt_channel_id TEXT,
+    yt_channel_name TEXT,
+    yt_channel_pic TEXT,
+    yt_subscribers INTEGER DEFAULT 0,
+    yt_video_count INTEGER DEFAULT 0,
+    yt_client_id TEXT,
+    yt_client_secret TEXT,
+    yt_refresh_token TEXT,
+    -- TikTok fields
+    tt_open_id TEXT,
+    tt_username TEXT,
+    tt_display_name TEXT,
+    tt_avatar_url TEXT,
+    tt_followers INTEGER DEFAULT 0,
+    tt_video_count INTEGER DEFAULT 0,
+    tt_client_key TEXT,
+    tt_client_secret TEXT,
+    tt_access_token TEXT,
+    tt_refresh_token TEXT,
+    tt_privacy_level TEXT DEFAULT 'PUBLIC_TO_EVERYONE',
+    tt_disable_duet BOOLEAN DEFAULT 0,
+    tt_disable_stitch BOOLEAN DEFAULT 0,
+    tt_disable_comment BOOLEAN DEFAULT 0,
+    -- LinkedIn fields
+    li_person_urn TEXT,
+    li_organization_urn TEXT,
+    li_display_name TEXT,
+    li_profile_pic TEXT,
+    li_followers INTEGER DEFAULT 0,
+    li_client_id TEXT,
+    li_client_secret TEXT,
+    li_access_token TEXT,
+    li_refresh_token TEXT,
+    li_visibility TEXT DEFAULT 'PUBLIC',
+    -- X (Twitter) fields
+    x_user_id TEXT,
+    x_username TEXT,
+    x_display_name TEXT,
+    x_profile_pic TEXT,
+    x_followers INTEGER DEFAULT 0,
+    x_tweet_count INTEGER DEFAULT 0,
+    x_client_id TEXT,
+    x_client_secret TEXT,
+    x_access_token TEXT,
+    x_refresh_token TEXT,
+    x_long_posts BOOLEAN DEFAULT 0,
+    -- Publishing settings
+    publish_to_ig BOOLEAN DEFAULT 1,
+    publish_to_fb BOOLEAN DEFAULT 1,
+    publish_to_stories BOOLEAN DEFAULT 0,
+    ig_trial_reels BOOLEAN DEFAULT 0,
+    -- Metadata
+    active BOOLEAN DEFAULT 1,
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now'))
+)
+"""
+
+_COMMENTS_TABLE_DDL = """
+CREATE TABLE {table_name} (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    platform TEXT NOT NULL CHECK(platform IN ('youtube', 'instagram', 'facebook', 'tiktok', 'linkedin', 'x')),
+    platform_comment_id TEXT NOT NULL,
+    platform_video_id TEXT,
+    platform_parent_id TEXT,
+    video_title TEXT DEFAULT '',
+    video_description TEXT DEFAULT '',
+    video_url TEXT DEFAULT '',
+    commenter_name TEXT DEFAULT '',
+    commenter_profile_url TEXT DEFAULT '',
+    comment_text TEXT NOT NULL,
+    comment_date TEXT,
+    like_count INTEGER DEFAULT 0,
+    has_owner_reply BOOLEAN DEFAULT 0,
+    reply_text TEXT,
+    reply_status TEXT DEFAULT 'none' CHECK(reply_status IN ('none', 'draft', 'edited', 'sending', 'sent', 'failed')),
+    reply_sent_at TEXT,
+    reply_platform_id TEXT,
+    reply_error TEXT,
+    ai_generated BOOLEAN DEFAULT 0,
+    fetched_at TEXT DEFAULT (datetime('now')),
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(account_id, platform_comment_id)
+)
+"""
 
 
 def _default_timezone() -> str:
@@ -86,44 +194,46 @@ def get_db():
         conn.close()
 
 
+def _migrate_table_check_constraint(conn: sqlite3.Connection, table: str, required_token: str, ddl_template: str) -> bool:
+    """Safely rebuild a table when an older CHECK constraint does not include newly supported platforms."""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    if not row or not row[0] or required_token in row[0]:
+        return False
+
+    existing_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    tmp_name = f"{table}_new_migration"
+
+    conn.execute(f"DROP TABLE IF EXISTS {tmp_name}")
+    conn.execute(ddl_template.format(table_name=tmp_name))
+    new_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tmp_name})").fetchall()]
+    common_cols = [c for c in existing_cols if c in new_cols]
+    cols_csv = ", ".join(common_cols)
+
+    conn.execute(f"INSERT INTO {tmp_name} ({cols_csv}) SELECT {cols_csv} FROM {table}")
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {tmp_name} RENAME TO {table}")
+    return True
+
+
 def init_db():
-    with get_db() as conn:
+    # First handle legacy CHECK constraint upgrades with foreign_keys OFF (SQLite requirement for table rebuild)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS accounts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                type TEXT NOT NULL CHECK(type IN ('instagram_facebook', 'youtube')),
-                -- Instagram/Facebook fields
-                fb_page_id TEXT,
-                fb_page_name TEXT,
-                fb_access_token TEXT,
-                ig_user_id TEXT,
-                ig_username TEXT,
-                ig_profile_pic TEXT,
-                ig_followers INTEGER DEFAULT 0,
-                ig_media_count INTEGER DEFAULT 0,
-                fb_followers INTEGER DEFAULT 0,
-                -- YouTube fields
-                yt_channel_id TEXT,
-                yt_channel_name TEXT,
-                yt_channel_pic TEXT,
-                yt_subscribers INTEGER DEFAULT 0,
-                yt_video_count INTEGER DEFAULT 0,
-                yt_client_id TEXT,
-                yt_client_secret TEXT,
-                yt_refresh_token TEXT,
-                -- Publishing settings
-                publish_to_ig BOOLEAN DEFAULT 1,
-                publish_to_fb BOOLEAN DEFAULT 1,
-                publish_to_stories BOOLEAN DEFAULT 0,
-                ig_trial_reels BOOLEAN DEFAULT 0,
-                -- Metadata
-                active BOOLEAN DEFAULT 1,
-                sort_order INTEGER DEFAULT 0,
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now'))
-            );
+        conn.execute("PRAGMA foreign_keys=OFF")
+        with conn:
+            _migrate_table_check_constraint(conn, "accounts", "'tiktok'", _ACCOUNTS_TABLE_DDL)
+            _migrate_table_check_constraint(conn, "comments", "'tiktok'", _COMMENTS_TABLE_DDL)
+    finally:
+        conn.close()
+
+    with get_db() as conn:
+        conn.executescript(f"""
+            {_ACCOUNTS_TABLE_DDL.format(table_name="IF NOT EXISTS accounts")};
 
             CREATE TABLE IF NOT EXISTS schedules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,21 +253,18 @@ def init_db():
             -- Films (long horizontal videos, independent of accounts)
             CREATE TABLE IF NOT EXISTS films (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                -- File assets
                 video_filename TEXT NOT NULL,
                 original_filename TEXT,
                 thumbnail_filename TEXT,
                 subtitle_filename TEXT,
                 file_size INTEGER,
                 duration REAL,
-                -- Metadata
                 title TEXT NOT NULL DEFAULT '',
                 fb_description TEXT DEFAULT '',
                 yt_description TEXT DEFAULT '',
                 yt_tags TEXT DEFAULT '[]',
                 yt_category TEXT DEFAULT '22',
                 yt_privacy TEXT DEFAULT 'public',
-                -- Facebook targeting
                 fb_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                 fb_publish_date TEXT,
                 fb_status TEXT DEFAULT 'draft' CHECK(fb_status IN ('draft','scheduled','publishing','published','failed')),
@@ -165,7 +272,6 @@ def init_db():
                 fb_permalink TEXT,
                 fb_error TEXT,
                 fb_published_at TEXT,
-                -- YouTube targeting
                 yt_account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                 yt_publish_date TEXT,
                 yt_status TEXT DEFAULT 'draft' CHECK(yt_status IN ('draft','scheduled','publishing','published','failed')),
@@ -173,10 +279,8 @@ def init_db():
                 yt_url TEXT,
                 yt_error TEXT,
                 yt_published_at TEXT,
-                -- Reel comment auto-link
                 topic_prefixes TEXT DEFAULT '',
                 fb_comment_template TEXT DEFAULT '',
-                -- Metadata
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -188,7 +292,6 @@ def init_db():
                 original_filename TEXT,
                 title TEXT DEFAULT '',
                 caption TEXT DEFAULT '',
-                -- Video metadata
                 video_type TEXT DEFAULT 'reel' CHECK(video_type IN ('reel', 'story', 'short', 'video')),
                 duration REAL,
                 file_size INTEGER,
@@ -206,10 +309,12 @@ def init_db():
                 target_fb BOOLEAN DEFAULT 1,
                 fb_title TEXT,
                 is_trial BOOLEAN DEFAULT NULL,
+                -- TikTok per-video override
+                tt_privacy_level TEXT,
                 -- Queue & status
                 status TEXT DEFAULT 'queued' CHECK(status IN ('queued', 'publishing', 'published', 'failed', 'archived')),
                 queue_position INTEGER DEFAULT 0,
-                -- Publishing results
+                -- Publishing results (IG / FB / YT / TikTok / LinkedIn / X)
                 published_at TEXT,
                 ig_media_id TEXT,
                 ig_permalink TEXT,
@@ -217,6 +322,15 @@ def init_db():
                 fb_permalink TEXT,
                 yt_video_id TEXT,
                 yt_url TEXT,
+                tt_publish_id TEXT,
+                tt_video_id TEXT,
+                tt_url TEXT,
+                li_video_urn TEXT,
+                li_post_urn TEXT,
+                li_url TEXT,
+                x_media_id TEXT,
+                x_tweet_id TEXT,
+                x_url TEXT,
                 error_message TEXT,
                 -- Source film (when reel is a fragment of a long film)
                 source_film_id INTEGER REFERENCES films(id) ON DELETE SET NULL,
@@ -228,7 +342,6 @@ def init_db():
                 yt_comment_posted INTEGER DEFAULT 0,
                 yt_comment_id TEXT,
                 yt_comment_error TEXT,
-                -- Metadata
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
             );
@@ -273,34 +386,7 @@ def init_db():
                 UNIQUE(account_id)
             );
 
-            -- Comments fetched from platforms
-            CREATE TABLE IF NOT EXISTS comments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                platform TEXT NOT NULL CHECK(platform IN ('youtube', 'instagram', 'facebook')),
-                platform_comment_id TEXT NOT NULL,
-                platform_video_id TEXT,
-                platform_parent_id TEXT,
-                video_title TEXT DEFAULT '',
-                video_description TEXT DEFAULT '',
-                video_url TEXT DEFAULT '',
-                commenter_name TEXT DEFAULT '',
-                commenter_profile_url TEXT DEFAULT '',
-                comment_text TEXT NOT NULL,
-                comment_date TEXT,
-                like_count INTEGER DEFAULT 0,
-                has_owner_reply BOOLEAN DEFAULT 0,
-                reply_text TEXT,
-                reply_status TEXT DEFAULT 'none' CHECK(reply_status IN ('none', 'draft', 'edited', 'sending', 'sent', 'failed')),
-                reply_sent_at TEXT,
-                reply_platform_id TEXT,
-                reply_error TEXT,
-                ai_generated BOOLEAN DEFAULT 0,
-                fetched_at TEXT DEFAULT (datetime('now')),
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now')),
-                UNIQUE(account_id, platform_comment_id)
-            );
+            {_COMMENTS_TABLE_DDL.format(table_name="IF NOT EXISTS comments")};
 
             CREATE INDEX IF NOT EXISTS idx_comments_account ON comments(account_id, platform);
             CREATE INDEX IF NOT EXISTS idx_comments_reply_status ON comments(account_id, reply_status);
@@ -339,7 +425,7 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_film_schedule_fb_account ON film_schedule_fb(account_id);
         """)
 
-        # Migrations for existing DBs (safe to run repeatedly — IF NOT EXISTS via try/except)
+        # Column migrations for existing DBs (safe to run repeatedly)
         for stmt in [
             "ALTER TABLE videos ADD COLUMN source_film_id INTEGER REFERENCES films(id) ON DELETE SET NULL",
             "ALTER TABLE videos ADD COLUMN fb_comment_text TEXT",
@@ -350,6 +436,51 @@ def init_db():
             "ALTER TABLE videos ADD COLUMN yt_comment_posted INTEGER DEFAULT 0",
             "ALTER TABLE videos ADD COLUMN yt_comment_id TEXT",
             "ALTER TABLE videos ADD COLUMN yt_comment_error TEXT",
+            "ALTER TABLE videos ADD COLUMN tt_privacy_level TEXT",
+            "ALTER TABLE videos ADD COLUMN tt_publish_id TEXT",
+            "ALTER TABLE videos ADD COLUMN tt_video_id TEXT",
+            "ALTER TABLE videos ADD COLUMN tt_url TEXT",
+            "ALTER TABLE videos ADD COLUMN li_video_urn TEXT",
+            "ALTER TABLE videos ADD COLUMN li_post_urn TEXT",
+            "ALTER TABLE videos ADD COLUMN li_url TEXT",
+            "ALTER TABLE videos ADD COLUMN x_media_id TEXT",
+            "ALTER TABLE videos ADD COLUMN x_tweet_id TEXT",
+            "ALTER TABLE videos ADD COLUMN x_url TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_open_id TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_username TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_display_name TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_avatar_url TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_followers INTEGER DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN tt_video_count INTEGER DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN tt_client_key TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_client_secret TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_access_token TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_refresh_token TEXT",
+            "ALTER TABLE accounts ADD COLUMN tt_privacy_level TEXT DEFAULT 'PUBLIC_TO_EVERYONE'",
+            "ALTER TABLE accounts ADD COLUMN tt_disable_duet BOOLEAN DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN tt_disable_stitch BOOLEAN DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN tt_disable_comment BOOLEAN DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN li_person_urn TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_organization_urn TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_display_name TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_profile_pic TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_followers INTEGER DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN li_client_id TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_client_secret TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_access_token TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_refresh_token TEXT",
+            "ALTER TABLE accounts ADD COLUMN li_visibility TEXT DEFAULT 'PUBLIC'",
+            "ALTER TABLE accounts ADD COLUMN x_user_id TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_username TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_display_name TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_profile_pic TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_followers INTEGER DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN x_tweet_count INTEGER DEFAULT 0",
+            "ALTER TABLE accounts ADD COLUMN x_client_id TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_client_secret TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_access_token TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_refresh_token TEXT",
+            "ALTER TABLE accounts ADD COLUMN x_long_posts BOOLEAN DEFAULT 0",
             "ALTER TABLE films ADD COLUMN topic_prefixes TEXT DEFAULT ''",
             "ALTER TABLE films ADD COLUMN fb_comment_template TEXT DEFAULT ''",
             "ALTER TABLE schedules ADD COLUMN story_enabled INTEGER DEFAULT 0",
@@ -364,7 +495,7 @@ def init_db():
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_source_film ON videos(source_film_id)")
 
-        # One-time migration: copy FB settings from old global film_schedule → film_schedule_fb
+        # One-time migration: copy FB settings from old global film_schedule -> film_schedule_fb
         try:
             old = conn.execute("SELECT * FROM film_schedule WHERE id=1").fetchone()
             if old and old["fb_account_id"] and old["fb_enabled"]:
@@ -408,23 +539,33 @@ def recover_stuck_publishing() -> dict:
 
 # ── Account Operations ──────────────────────────────────────────────
 
+_ACCOUNT_UPDATABLE_FIELDS = [
+    "name",
+    "fb_page_id", "fb_page_name", "fb_access_token",
+    "ig_user_id", "ig_username", "ig_profile_pic", "ig_followers",
+    "ig_media_count", "fb_followers",
+    "yt_channel_id", "yt_channel_name", "yt_channel_pic",
+    "yt_subscribers", "yt_video_count", "yt_client_id",
+    "yt_client_secret", "yt_refresh_token",
+    "tt_open_id", "tt_username", "tt_display_name", "tt_avatar_url",
+    "tt_followers", "tt_video_count", "tt_client_key", "tt_client_secret",
+    "tt_access_token", "tt_refresh_token", "tt_privacy_level",
+    "tt_disable_duet", "tt_disable_stitch", "tt_disable_comment",
+    "li_person_urn", "li_organization_urn", "li_display_name", "li_profile_pic",
+    "li_followers", "li_client_id", "li_client_secret",
+    "li_access_token", "li_refresh_token", "li_visibility",
+    "x_user_id", "x_username", "x_display_name", "x_profile_pic",
+    "x_followers", "x_tweet_count", "x_client_id", "x_client_secret",
+    "x_access_token", "x_refresh_token", "x_long_posts",
+    "publish_to_ig", "publish_to_fb", "publish_to_stories",
+    "ig_trial_reels", "active", "sort_order",
+]
+
+
 def create_account(data: dict) -> dict:
     with get_db() as conn:
         max_order = conn.execute("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts").fetchone()[0]
-        cur = conn.execute("""
-            INSERT INTO accounts (name, type, fb_page_id, fb_page_name, fb_access_token,
-                ig_user_id, ig_username, ig_profile_pic, ig_followers, ig_media_count,
-                fb_followers, yt_channel_id, yt_channel_name, yt_channel_pic,
-                yt_subscribers, yt_video_count, yt_client_id, yt_client_secret,
-                yt_refresh_token, publish_to_ig, publish_to_fb, publish_to_stories,
-                ig_trial_reels, active, sort_order)
-            VALUES (:name, :type, :fb_page_id, :fb_page_name, :fb_access_token,
-                :ig_user_id, :ig_username, :ig_profile_pic, :ig_followers, :ig_media_count,
-                :fb_followers, :yt_channel_id, :yt_channel_name, :yt_channel_pic,
-                :yt_subscribers, :yt_video_count, :yt_client_id, :yt_client_secret,
-                :yt_refresh_token, :publish_to_ig, :publish_to_fb, :publish_to_stories,
-                :ig_trial_reels, :active, :sort_order)
-        """, {
+        payload = {
             "name": data.get("name", ""),
             "type": data.get("type", "instagram_facebook"),
             "fb_page_id": data.get("fb_page_id"),
@@ -444,13 +585,51 @@ def create_account(data: dict) -> dict:
             "yt_client_id": data.get("yt_client_id"),
             "yt_client_secret": data.get("yt_client_secret"),
             "yt_refresh_token": data.get("yt_refresh_token"),
+            "tt_open_id": data.get("tt_open_id"),
+            "tt_username": data.get("tt_username"),
+            "tt_display_name": data.get("tt_display_name"),
+            "tt_avatar_url": data.get("tt_avatar_url"),
+            "tt_followers": data.get("tt_followers", 0),
+            "tt_video_count": data.get("tt_video_count", 0),
+            "tt_client_key": data.get("tt_client_key"),
+            "tt_client_secret": data.get("tt_client_secret"),
+            "tt_access_token": data.get("tt_access_token"),
+            "tt_refresh_token": data.get("tt_refresh_token"),
+            "tt_privacy_level": data.get("tt_privacy_level") or "PUBLIC_TO_EVERYONE",
+            "tt_disable_duet": data.get("tt_disable_duet", 0),
+            "tt_disable_stitch": data.get("tt_disable_stitch", 0),
+            "tt_disable_comment": data.get("tt_disable_comment", 0),
+            "li_person_urn": data.get("li_person_urn"),
+            "li_organization_urn": data.get("li_organization_urn"),
+            "li_display_name": data.get("li_display_name"),
+            "li_profile_pic": data.get("li_profile_pic"),
+            "li_followers": data.get("li_followers", 0),
+            "li_client_id": data.get("li_client_id"),
+            "li_client_secret": data.get("li_client_secret"),
+            "li_access_token": data.get("li_access_token"),
+            "li_refresh_token": data.get("li_refresh_token"),
+            "li_visibility": data.get("li_visibility") or "PUBLIC",
+            "x_user_id": data.get("x_user_id"),
+            "x_username": data.get("x_username"),
+            "x_display_name": data.get("x_display_name"),
+            "x_profile_pic": data.get("x_profile_pic"),
+            "x_followers": data.get("x_followers", 0),
+            "x_tweet_count": data.get("x_tweet_count", 0),
+            "x_client_id": data.get("x_client_id"),
+            "x_client_secret": data.get("x_client_secret"),
+            "x_access_token": data.get("x_access_token"),
+            "x_refresh_token": data.get("x_refresh_token"),
+            "x_long_posts": data.get("x_long_posts", 0),
             "publish_to_ig": data.get("publish_to_ig", 1),
             "publish_to_fb": data.get("publish_to_fb", 1),
             "publish_to_stories": data.get("publish_to_stories", 0),
             "ig_trial_reels": data.get("ig_trial_reels", 0),
             "active": data.get("active", 1),
             "sort_order": max_order,
-        })
+        }
+        cols = ", ".join(payload.keys())
+        placeholders = ", ".join(f":{k}" for k in payload.keys())
+        cur = conn.execute(f"INSERT INTO accounts ({cols}) VALUES ({placeholders})", payload)
         account_id = cur.lastrowid
         # Create default schedule
         conn.execute("""
@@ -476,17 +655,9 @@ def get_account(account_id: int):
 
 
 def update_account(account_id: int, data: dict):
-    allowed = [
-        "name", "fb_page_id", "fb_page_name", "fb_access_token",
-        "ig_user_id", "ig_username", "ig_profile_pic", "ig_followers",
-        "ig_media_count", "fb_followers", "yt_channel_id", "yt_channel_name",
-        "yt_channel_pic", "yt_subscribers", "yt_video_count", "yt_client_id",
-        "yt_client_secret", "yt_refresh_token", "publish_to_ig", "publish_to_fb",
-        "publish_to_stories", "ig_trial_reels", "active", "sort_order",
-    ]
     fields = []
     values = {}
-    for key in allowed:
+    for key in _ACCOUNT_UPDATABLE_FIELDS:
         if key in data:
             fields.append(f"{key} = :{key}")
             values[key] = data[key]
@@ -568,20 +739,7 @@ def add_video(data: dict) -> dict:
             "SELECT COALESCE(MAX(queue_position), -1) + 1 FROM videos WHERE account_id = ? AND status = 'queued'",
             (data["account_id"],)
         ).fetchone()[0]
-        cur = conn.execute("""
-            INSERT INTO videos (account_id, filename, original_filename, title, caption,
-                video_type, duration, file_size, yt_title, yt_description, yt_tags,
-                yt_category, yt_privacy, status, queue_position, subtitle_file,
-                published_at, ig_media_id, ig_permalink, fb_video_id, fb_permalink,
-                yt_video_id, yt_url, target_ig, target_fb, fb_title, is_trial,
-                source_film_id, fb_comment_text, yt_comment_text)
-            VALUES (:account_id, :filename, :original_filename, :title, :caption,
-                :video_type, :duration, :file_size, :yt_title, :yt_description, :yt_tags,
-                :yt_category, :yt_privacy, :status, :queue_position, :subtitle_file,
-                :published_at, :ig_media_id, :ig_permalink, :fb_video_id, :fb_permalink,
-                :yt_video_id, :yt_url, :target_ig, :target_fb, :fb_title, :is_trial,
-                :source_film_id, :fb_comment_text, :yt_comment_text)
-        """, {
+        payload = {
             "account_id": data["account_id"],
             "filename": data["filename"],
             "original_filename": data.get("original_filename", data["filename"]),
@@ -605,6 +763,16 @@ def add_video(data: dict) -> dict:
             "fb_permalink": data.get("fb_permalink"),
             "yt_video_id": data.get("yt_video_id"),
             "yt_url": data.get("yt_url"),
+            "tt_publish_id": data.get("tt_publish_id"),
+            "tt_video_id": data.get("tt_video_id"),
+            "tt_url": data.get("tt_url"),
+            "tt_privacy_level": data.get("tt_privacy_level"),
+            "li_video_urn": data.get("li_video_urn"),
+            "li_post_urn": data.get("li_post_urn"),
+            "li_url": data.get("li_url"),
+            "x_media_id": data.get("x_media_id"),
+            "x_tweet_id": data.get("x_tweet_id"),
+            "x_url": data.get("x_url"),
             "target_ig": data.get("target_ig", 1),
             "target_fb": data.get("target_fb", 1),
             "fb_title": data.get("fb_title"),
@@ -612,7 +780,10 @@ def add_video(data: dict) -> dict:
             "source_film_id": data.get("source_film_id"),
             "fb_comment_text": data.get("fb_comment_text"),
             "yt_comment_text": data.get("yt_comment_text"),
-        })
+        }
+        cols = ", ".join(payload.keys())
+        placeholders = ", ".join(f":{k}" for k in payload.keys())
+        cur = conn.execute(f"INSERT INTO videos ({cols}) VALUES ({placeholders})", payload)
         return dict(conn.execute("SELECT * FROM videos WHERE id = ?", (cur.lastrowid,)).fetchone())
 
 
@@ -652,7 +823,11 @@ def update_video(video_id: int, data: dict):
     allowed = [
         "title", "caption", "video_type", "status", "queue_position",
         "published_at", "ig_media_id", "ig_permalink", "fb_video_id",
-        "fb_permalink", "yt_video_id", "yt_url", "error_message",
+        "fb_permalink", "yt_video_id", "yt_url",
+        "tt_publish_id", "tt_video_id", "tt_url", "tt_privacy_level",
+        "li_video_urn", "li_post_urn", "li_url",
+        "x_media_id", "x_tweet_id", "x_url",
+        "error_message",
         "yt_title", "yt_description", "yt_tags", "yt_category", "yt_privacy",
         "thumbnail_time", "subtitle_file", "target_ig", "target_fb", "fb_title",
         "is_trial",
@@ -764,7 +939,6 @@ def _count_published_today_conn(conn, account_id: int, timezone: str = None) -> 
     tz = ZoneInfo(timezone or _default_timezone())
     today_date = datetime.now(tz).date()
     today_str = today_date.strftime("%Y-%m-%d")
-    # Fetch recent published_at values (today or adjacent day in case of timezone offsets)
     yesterday_str = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
     rows = conn.execute(
         "SELECT published_at FROM videos WHERE account_id = ? AND status = 'published' "
@@ -1109,8 +1283,6 @@ def update_film(film_id: int, data: dict):
             val = data[key]
             if key == "yt_tags":
                 val = _normalize_yt_tags(val)
-            # Normalize ISO datetime-local strings ('YYYY-MM-DDTHH:MM') to
-            # 'YYYY-MM-DD HH:MM' so string-comparison in scheduler works.
             if key in ("fb_publish_date", "yt_publish_date") and isinstance(val, str):
                 val = _normalize_publish_date(val)
             values[key] = val
@@ -1469,7 +1641,6 @@ def upsert_ai_settings(data: dict):
                 active = 1,
                 updated_at = datetime('now')
         """, {"provider": provider, "api_key": api_key, "model_name": model_name})
-        # Deactivate other providers
         conn.execute("UPDATE ai_settings SET active = 0 WHERE provider != ?", (provider,))
     return get_ai_settings()
 

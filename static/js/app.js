@@ -161,61 +161,95 @@ async function loadAccounts() {
     }
 }
 
+const ACCOUNT_TYPE_META = {
+    instagram_facebook: { label: 'Instagram + Facebook', shortTag: 'IG+FB', cls: 'igfb', syncLabel: 'Instagrama i Facebooka' },
+    youtube: { label: 'YouTube', shortTag: 'YT', cls: 'yt', syncLabel: 'YouTube' },
+    tiktok: { label: 'TikTok', shortTag: 'TT', cls: 'tt', syncLabel: 'TikToka' },
+    linkedin: { label: 'LinkedIn', shortTag: 'LI', cls: 'li', syncLabel: 'LinkedIn' },
+    x: { label: 'X (Twitter)', shortTag: 'X', cls: 'x', syncLabel: 'X (Twitter)' },
+};
+
+function renderSidebarSection(title, list, emptyLabel, renderItem) {
+    let html = `<div class="sidebar-section">
+        <div class="sidebar-section-title">${title}</div>`;
+    if (list.length === 0) {
+        html += `<div class="sidebar-item" style="color:var(--text-muted);font-size:12px;cursor:default">${emptyLabel}</div>`;
+    } else {
+        for (const acc of list) {
+            html += renderItem(acc);
+        }
+    }
+    html += '</div>';
+    return html;
+}
+
+function renderSidebarItem(acc, iconHtml, metaHtml, warn = false) {
+    const queueCount = acc.stats?.queued || 0;
+    return `<div class="sidebar-item ${acc.id === currentAccountId ? 'active' : ''}"
+                 onclick="selectAccount(${acc.id})">
+        <div class="sidebar-item-icon">${iconHtml}</div>
+        <div class="sidebar-item-info">
+            <div class="sidebar-item-name">${esc(acc.name)}</div>
+            <div class="sidebar-item-meta" ${warn ? 'style="color:var(--yellow)"' : ''}>${metaHtml}</div>
+        </div>
+        ${queueCount > 0 ? `<span class="sidebar-item-badge">${queueCount}</span>` : ''}
+    </div>`;
+}
+
 function renderSidebar() {
     const igFbAccounts = accounts.filter(a => a.type === 'instagram_facebook');
     const ytAccounts = accounts.filter(a => a.type === 'youtube');
+    const ttAccounts = accounts.filter(a => a.type === 'tiktok');
+    const liAccounts = accounts.filter(a => a.type === 'linkedin');
+    const xAccounts = accounts.filter(a => a.type === 'x');
 
     let html = '';
 
-    // IG+FB section
-    html += `<div class="sidebar-section">
-        <div class="sidebar-section-title">Instagram + Facebook</div>`;
-    for (const acc of igFbAccounts) {
-        const queueCount = acc.stats?.queued || 0;
+    html += renderSidebarSection('Instagram + Facebook', igFbAccounts, 'Brak kont IG+FB', acc => {
         const hasToken = acc.fb_access_token === '***configured***';
         const pic = safeUrl(acc.ig_profile_pic);
-        const icon = pic
-            ? `<img src="${esc(pic)}" alt="">`
-            : esc((acc.name || '?').charAt(0).toUpperCase());
+        const icon = pic ? `<img src="${esc(pic)}" alt="">` : esc((acc.name || '?').charAt(0).toUpperCase());
         const meta = acc.ig_username
             ? '@' + esc(acc.ig_username)
             : (hasToken ? 'Po\u0142\u0105czono' : '\u26a0 Brak tokena');
-        html += `<div class="sidebar-item ${acc.id === currentAccountId ? 'active' : ''}"
-                     onclick="selectAccount(${acc.id})">
-            <div class="sidebar-item-icon">${icon}</div>
-            <div class="sidebar-item-info">
-                <div class="sidebar-item-name">${esc(acc.name)}</div>
-                <div class="sidebar-item-meta" ${!hasToken && !acc.ig_username ? 'style="color:var(--yellow)"' : ''}>${meta}</div>
-            </div>
-            ${queueCount > 0 ? `<span class="sidebar-item-badge">${queueCount}</span>` : ''}
-        </div>`;
-    }
-    html += '</div>';
+        return renderSidebarItem(acc, icon, meta, !hasToken && !acc.ig_username);
+    });
 
-    // YouTube section
-    html += `<div class="sidebar-section">
-        <div class="sidebar-section-title">YouTube</div>`;
-    for (const acc of ytAccounts) {
-        const queueCount = acc.stats?.queued || 0;
+    html += renderSidebarSection('YouTube', ytAccounts, 'Brak kont YouTube', acc => {
+        const hasToken = acc.yt_refresh_token === '***configured***';
         const pic = safeUrl(acc.yt_channel_pic);
-        const icon = pic
-            ? `<img src="${esc(pic)}" alt="">`
-            : '\u25B6';
-        html += `<div class="sidebar-item ${acc.id === currentAccountId ? 'active' : ''}"
-                     onclick="selectAccount(${acc.id})">
-            <div class="sidebar-item-icon">${icon}</div>
-            <div class="sidebar-item-info">
-                <div class="sidebar-item-name">${esc(acc.name)}</div>
-                <div class="sidebar-item-meta">${esc(acc.yt_channel_name || 'Nie po\u0142\u0105czono')}</div>
-            </div>
-            ${queueCount > 0 ? `<span class="sidebar-item-badge">${queueCount}</span>` : ''}
-        </div>`;
-    }
-    if (ytAccounts.length === 0) {
-        html += `<div class="sidebar-item" style="color:var(--text-muted);font-size:12px;cursor:default">
-            Brak kont YouTube</div>`;
-    }
-    html += '</div>';
+        const icon = pic ? `<img src="${esc(pic)}" alt="">` : '\u25B6';
+        const meta = esc(acc.yt_channel_name || (hasToken ? 'Po\u0142\u0105czono' : 'Nie po\u0142\u0105czono'));
+        return renderSidebarItem(acc, icon, meta, !hasToken && !acc.yt_channel_name);
+    });
+
+    html += renderSidebarSection('TikTok', ttAccounts, 'Brak kont TikTok', acc => {
+        const hasToken = acc.tt_access_token === '***configured***' || acc.tt_refresh_token === '***configured***';
+        const pic = safeUrl(acc.tt_avatar_url);
+        const icon = pic ? `<img src="${esc(pic)}" alt="">` : '\u266A';
+        const meta = acc.tt_username
+            ? '@' + esc(acc.tt_username)
+            : esc(acc.tt_display_name || (hasToken ? 'Po\u0142\u0105czono' : 'Nie po\u0142\u0105czono'));
+        return renderSidebarItem(acc, icon, meta, !hasToken && !acc.tt_username);
+    });
+
+    html += renderSidebarSection('LinkedIn', liAccounts, 'Brak kont LinkedIn', acc => {
+        const hasToken = acc.li_access_token === '***configured***' || acc.li_refresh_token === '***configured***';
+        const pic = safeUrl(acc.li_profile_pic);
+        const icon = pic ? `<img src="${esc(pic)}" alt="">` : 'in';
+        const meta = esc(acc.li_display_name || (acc.li_organization_urn ? 'Strona firmowa' : (hasToken ? 'Po\u0142\u0105czono' : 'Nie po\u0142\u0105czono')));
+        return renderSidebarItem(acc, icon, meta, !hasToken && !acc.li_display_name);
+    });
+
+    html += renderSidebarSection('X (Twitter)', xAccounts, 'Brak kont X', acc => {
+        const hasToken = acc.x_access_token === '***configured***' || acc.x_refresh_token === '***configured***';
+        const pic = safeUrl(acc.x_profile_pic);
+        const icon = pic ? `<img src="${esc(pic)}" alt="">` : '\uD835\uDD4F';
+        const meta = acc.x_username
+            ? '@' + esc(acc.x_username)
+            : esc(acc.x_display_name || (hasToken ? 'Po\u0142\u0105czono' : 'Nie po\u0142\u0105czono'));
+        return renderSidebarItem(acc, icon, meta, !hasToken && !acc.x_username);
+    });
 
     // Films section
     html += `<div class="sidebar-section">
@@ -246,18 +280,21 @@ function renderNoAccount() {
 }
 
 async function selectAccount(id) {
+    const changedAccount = currentAccountId !== id;
     currentAccountId = id;
     currentView = 'account';
+    if (changedAccount) {
+        publishedFilter = 'all';
+    }
     closeMobileSidebar();
     renderSidebar();
     const acc = accounts.find(a => a.id === id);
     if (!acc) return;
 
-    const isYT = acc.type === 'youtube';
-    if (isYT && currentTab === 'stories') {
+    if (acc.type !== 'instagram_facebook' && currentTab === 'stories') {
         currentTab = 'queue';
     }
-    await renderAccountView(acc, isYT);
+    await renderAccountView(acc);
     switchTab(currentTab);
 }
 
@@ -269,23 +306,45 @@ async function selectFilms() {
     await renderFilmsView();
 }
 
-async function renderAccountView(acc, isYT) {
-    const statsRow = isYT
-        ? `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.yt_subscribers)}</span><span class="account-stat-label">Sub</span></div>
-           <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.yt_video_count)}</span><span class="account-stat-label">Film\u00f3w</span></div>`
-        : `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.ig_followers)}</span><span class="account-stat-label">IG</span></div>
-           <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.fb_followers)}</span><span class="account-stat-label">FB</span></div>
-           <div class="account-stat"><span class="account-stat-value">${acc.ig_media_count || 0}</span><span class="account-stat-label">Post\u00f3w</span></div>`;
+async function renderAccountView(acc) {
+    const t = acc.type;
+    let statsRow = '';
+    let avatar = '';
+    let handle = '';
 
-    const ytPic = safeUrl(acc.yt_channel_pic);
-    const igPic = safeUrl(acc.ig_profile_pic);
-    const avatar = isYT
-        ? (ytPic ? `<img src="${esc(ytPic)}" alt="">` : '\u25B6')
-        : (igPic ? `<img src="${esc(igPic)}" alt="">` : esc((acc.name || '?').charAt(0)));
-
-    const handle = isYT
-        ? (acc.yt_channel_name || '')
-        : (acc.ig_username ? `@${acc.ig_username}` : '') + (acc.fb_page_name ? ` \u2022 ${acc.fb_page_name}` : '');
+    if (t === 'youtube') {
+        statsRow = `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.yt_subscribers)}</span><span class="account-stat-label">Sub</span></div>
+            <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.yt_video_count)}</span><span class="account-stat-label">Film\u00f3w</span></div>`;
+        const ytPic = safeUrl(acc.yt_channel_pic);
+        avatar = ytPic ? `<img src="${esc(ytPic)}" alt="">` : '\u25B6';
+        handle = acc.yt_channel_name || '';
+    } else if (t === 'tiktok') {
+        statsRow = `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.tt_followers)}</span><span class="account-stat-label">Obserwuj\u0105cy</span></div>
+            <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.tt_video_count)}</span><span class="account-stat-label">Film\u00f3w</span></div>`;
+        const ttPic = safeUrl(acc.tt_avatar_url);
+        avatar = ttPic ? `<img src="${esc(ttPic)}" alt="">` : '\u266A';
+        handle = (acc.tt_username ? `@${acc.tt_username}` : '')
+            + (acc.tt_display_name && acc.tt_display_name !== acc.tt_username ? `${acc.tt_username ? ' \u2022 ' : ''}${acc.tt_display_name}` : '');
+    } else if (t === 'linkedin') {
+        statsRow = `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.li_followers)}</span><span class="account-stat-label">Obserwuj\u0105cy</span></div>`;
+        const liPic = safeUrl(acc.li_profile_pic);
+        avatar = liPic ? `<img src="${esc(liPic)}" alt="">` : 'in';
+        const authorTag = acc.li_organization_urn ? `Strona firmowa (${acc.li_organization_urn})` : (acc.li_person_urn ? 'Profil osobisty' : '');
+        handle = [acc.li_display_name || '', authorTag].filter(Boolean).join(' \u2022 ');
+    } else if (t === 'x') {
+        statsRow = `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.x_followers)}</span><span class="account-stat-label">Obserwuj\u0105cy</span></div>
+            <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.x_tweet_count)}</span><span class="account-stat-label">Post\u00f3w</span></div>`;
+        const xPic = safeUrl(acc.x_profile_pic);
+        avatar = xPic ? `<img src="${esc(xPic)}" alt="">` : '\uD835\uDD4F';
+        handle = (acc.x_username ? `@${acc.x_username}` : '') + (acc.x_display_name ? `${acc.x_username ? ' \u2022 ' : ''}${acc.x_display_name}` : '');
+    } else {
+        statsRow = `<div class="account-stat"><span class="account-stat-value">${fmtNum(acc.ig_followers)}</span><span class="account-stat-label">IG</span></div>
+            <div class="account-stat"><span class="account-stat-value">${fmtNum(acc.fb_followers)}</span><span class="account-stat-label">FB</span></div>
+            <div class="account-stat"><span class="account-stat-value">${acc.ig_media_count || 0}</span><span class="account-stat-label">Post\u00f3w</span></div>`;
+        const igPic = safeUrl(acc.ig_profile_pic);
+        avatar = igPic ? `<img src="${esc(igPic)}" alt="">` : esc((acc.name || '?').charAt(0));
+        handle = (acc.ig_username ? `@${acc.ig_username}` : '') + (acc.fb_page_name ? ` \u2022 ${acc.fb_page_name}` : '');
+    }
 
     const stats = acc.stats || {};
 
@@ -294,22 +353,18 @@ async function renderAccountView(acc, isYT) {
     try { cStats = await api('GET', `/accounts/${acc.id}/comments/stats`); } catch(e) {}
     const cBadge = cStats.no_reply ? `<span class="tab-badge">${cStats.no_reply}</span>` : '';
 
-    const tabsHtml = isYT
-        ? `<div class="tab active" data-tab="queue" onclick="switchTab('queue')">Kolejka<span class="tab-badge">${stats.queued || 0}</span></div>
-           <div class="tab" data-tab="published" onclick="switchTab('published')">Opublikowane<span class="tab-badge">${stats.published || 0}</span></div>
-           <div class="tab" data-tab="comments" onclick="switchTab('comments')">Komentarze${cBadge}</div>
-           <div class="tab" data-tab="upload" onclick="switchTab('upload')">Upload</div>
-           <div class="tab" data-tab="schedule" onclick="switchTab('schedule')">Harmonogram</div>
-           <div class="tab" data-tab="logs" onclick="switchTab('logs')">Logi</div>
-           <div class="tab" data-tab="settings" onclick="switchTab('settings')">Ustawienia</div>`
-        : `<div class="tab active" data-tab="queue" onclick="switchTab('queue')">Kolejka<span class="tab-badge">${stats.queued || 0}</span></div>
-           <div class="tab" data-tab="published" onclick="switchTab('published')">Opublikowane<span class="tab-badge">${stats.published || 0}</span></div>
-           <div class="tab" data-tab="comments" onclick="switchTab('comments')">Komentarze${cBadge}</div>
-           <div class="tab" data-tab="stories" onclick="switchTab('stories')">Relacje</div>
-           <div class="tab" data-tab="upload" onclick="switchTab('upload')">Upload</div>
-           <div class="tab" data-tab="schedule" onclick="switchTab('schedule')">Harmonogram</div>
-           <div class="tab" data-tab="logs" onclick="switchTab('logs')">Logi</div>
-           <div class="tab" data-tab="settings" onclick="switchTab('settings')">Ustawienia</div>`;
+    const storiesTab = t === 'instagram_facebook'
+        ? `<div class="tab" data-tab="stories" onclick="switchTab('stories')">Relacje</div>`
+        : '';
+
+    const tabsHtml = `<div class="tab active" data-tab="queue" onclick="switchTab('queue')">Kolejka<span class="tab-badge">${stats.queued || 0}</span></div>
+        <div class="tab" data-tab="published" onclick="switchTab('published')">Opublikowane<span class="tab-badge">${stats.published || 0}</span></div>
+        <div class="tab" data-tab="comments" onclick="switchTab('comments')">Komentarze${cBadge}</div>
+        ${storiesTab}
+        <div class="tab" data-tab="upload" onclick="switchTab('upload')">Upload</div>
+        <div class="tab" data-tab="schedule" onclick="switchTab('schedule')">Harmonogram</div>
+        <div class="tab" data-tab="logs" onclick="switchTab('logs')">Logi</div>
+        <div class="tab" data-tab="settings" onclick="switchTab('settings')">Ustawienia</div>`;
 
     document.getElementById('main-content').innerHTML = `
         <div class="account-header">
@@ -363,20 +418,29 @@ let _queueVideos = [];
 let _queueShown = 0;
 let queueSort = 'position'; // 'position', 'latest'
 
-function buildQueueCard(v, i, total, isYT, acc) {
+function buildQueueCard(v, i, total, acc) {
     const thumb = videoUrl(v.account_id, 'queue', v.filename);
     const typeLabel = { reel: 'Reel', story: 'Story', short: 'Short', video: 'Film' }[v.video_type] || v.video_type;
     const caption = v.caption || v.title || v.filename;
     const size = v.file_size ? fmtSize(v.file_size) : '';
     const estDate = v.estimated_publish_at ? fmtDateFull(v.estimated_publish_at) : '';
     let platformBadges = '';
-    if (!isYT) {
+    const accType = acc?.type || 'instagram_facebook';
+    if (accType === 'instagram_facebook') {
         const igOn = v.target_ig !== 0;
         const fbOn = v.target_fb !== 0;
         const trialOn = v.is_trial === 1 || (v.is_trial === null && acc?.ig_trial_reels);
         platformBadges = `<span class="platform-badge ig clickable ${igOn ? '' : 'off'}" onclick="togglePlatform(event, ${v.id}, 'target_ig', ${igOn ? 'false' : 'true'})" title="Kliknij aby ${igOn ? 'wy\u0142\u0105czy\u0107' : 'w\u0142\u0105czy\u0107'} Instagram">IG</span>`
             + `<span class="platform-badge fb clickable ${fbOn ? '' : 'off'}" onclick="togglePlatform(event, ${v.id}, 'target_fb', ${fbOn ? 'false' : 'true'})" title="Kliknij aby ${fbOn ? 'wy\u0142\u0105czy\u0107' : 'w\u0142\u0105czy\u0107'} Facebook">FB</span>`
             + (trialOn ? `<span class="platform-badge trial" title="Rolka pr\u00f3bna (Trial Reel)">T</span>` : '');
+    } else if (accType === 'youtube') {
+        platformBadges = `<span class="platform-badge yt">YT</span>`;
+    } else if (accType === 'tiktok') {
+        platformBadges = `<span class="platform-badge tt">TT</span>`;
+    } else if (accType === 'linkedin') {
+        platformBadges = `<span class="platform-badge li">LI</span>`;
+    } else if (accType === 'x') {
+        platformBadges = `<span class="platform-badge x">X</span>`;
     }
     const filmBadge = v.source_film_id
         ? `<span class="platform-badge film-link" title="Powi\u0105zana z d\u0142ugim filmem (komentarz po publikacji FB)">\u{1F3AC} film${v.fb_comment_text ? ' \u2713' : ' \u2014 brak komentarza'}</span>`
@@ -422,12 +486,11 @@ function buildQueueCard(v, i, total, isYT, acc) {
 
 function showMoreQueue() {
     const acc = accounts.find(a => a.id === currentAccountId);
-    const isYT = acc?.type === 'youtube';
     const list = document.getElementById('video-queue');
     const end = Math.min(_queueShown + PAGE_SIZE, _queueVideos.length);
     let html = '';
     for (let i = _queueShown; i < end; i++) {
-        html += buildQueueCard(_queueVideos[i], i, _queueVideos.length, isYT, acc);
+        html += buildQueueCard(_queueVideos[i], i, _queueVideos.length, acc);
     }
     // Remove old "load more" button
     const oldBtn = document.getElementById('queue-load-more');
@@ -446,8 +509,6 @@ function showMoreQueue() {
 }
 
 async function renderQueue(container) {
-    const acc = accounts.find(a => a.id === currentAccountId);
-    const isYT = acc?.type === 'youtube';
     try {
         _queueVideos = await api('GET', `/accounts/${currentAccountId}/videos?status=queued`);
         _queueShown = 0;
@@ -501,7 +562,7 @@ async function togglePlatform(event, videoId, field, value) {
 
 // ── Published Tab ───────────────────────────────────────────────────
 
-let publishedFilter = 'all'; // 'all', 'ig', 'fb', 'yt'
+let publishedFilter = 'all'; // 'all', 'ig', 'fb', 'yt', 'tt', 'li', 'x'
 let publishedSort = 'newest'; // 'newest', 'oldest'
 
 let _publishedAll = [];
@@ -513,9 +574,15 @@ function buildPublishedCard(v) {
     const igHref = safeUrl(v.ig_permalink);
     const fbHref = safeUrl(v.fb_permalink);
     const ytHref = safeUrl(v.yt_url);
+    const ttHref = safeUrl(v.tt_url);
+    const liHref = safeUrl(v.li_url);
+    const xHref = safeUrl(v.x_url);
     if (igHref || v.ig_media_id) platforms.push(`<a href="${esc(igHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge ig">IG</a>`);
     if (fbHref || v.fb_video_id) platforms.push(`<a href="${esc(fbHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge fb">FB</a>`);
     if (ytHref || v.yt_video_id) platforms.push(`<a href="${esc(ytHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge yt">YT</a>`);
+    if (ttHref || v.tt_video_id || v.tt_publish_id) platforms.push(`<a href="${esc(ttHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge tt">TT</a>`);
+    if (liHref || v.li_post_urn) platforms.push(`<a href="${esc(liHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge li">LI</a>`);
+    if (xHref || v.x_tweet_id) platforms.push(`<a href="${esc(xHref || '#')}" target="_blank" rel="noopener noreferrer" class="platform-badge x">X</a>`);
     const dateStr = v.published_at ? fmtDate(v.published_at) : fmtDate(v.created_at);
     const thumbSrc = videoUrl(v.account_id, isFailed ? 'queue' : 'archive', v.filename) + '#t=0.5';
     return `<div class="published-card" style="${isFailed ? 'border-color:var(--red-dim)' : ''}">
@@ -567,7 +634,7 @@ async function renderPublished(container) {
         const failed = await api('GET', `/accounts/${currentAccountId}/videos?status=failed`);
         let all = [...failed, ...videos];
         const acc = accounts.find(a => a.id === currentAccountId);
-        const isYT = acc?.type === 'youtube';
+        const accType = acc?.type || 'instagram_facebook';
 
         all.sort((a, b) => {
             const da = new Date(a.published_at || a.created_at || 0);
@@ -578,6 +645,9 @@ async function renderPublished(container) {
         if (publishedFilter === 'ig') all = all.filter(v => v.ig_media_id || v.ig_permalink);
         else if (publishedFilter === 'fb') all = all.filter(v => v.fb_video_id || v.fb_permalink);
         else if (publishedFilter === 'yt') all = all.filter(v => v.yt_video_id || v.yt_url);
+        else if (publishedFilter === 'tt') all = all.filter(v => v.tt_video_id || v.tt_publish_id || v.tt_url);
+        else if (publishedFilter === 'li') all = all.filter(v => v.li_post_urn || v.li_url);
+        else if (publishedFilter === 'x') all = all.filter(v => v.x_tweet_id || v.x_url);
 
         if (videos.length === 0 && failed.length === 0) {
             container.innerHTML = `<div class="tab-content active">
@@ -593,13 +663,24 @@ async function renderPublished(container) {
         _publishedAll = all;
         _publishedShown = 0;
 
+        let filterButtons = `<button class="btn btn-sm ${publishedFilter === 'all' ? 'active' : ''}" onclick="setPublishedFilter('all')">Wszystkie (${videos.length + failed.length})</button>`;
+        if (accType === 'instagram_facebook') {
+            filterButtons += `<button class="btn btn-sm ${publishedFilter === 'ig' ? 'active' : ''}" onclick="setPublishedFilter('ig')">Instagram</button>
+                <button class="btn btn-sm ${publishedFilter === 'fb' ? 'active' : ''}" onclick="setPublishedFilter('fb')">Facebook</button>`;
+        } else if (accType === 'youtube') {
+            filterButtons += `<button class="btn btn-sm ${publishedFilter === 'yt' ? 'active' : ''}" onclick="setPublishedFilter('yt')">YouTube</button>`;
+        } else if (accType === 'tiktok') {
+            filterButtons += `<button class="btn btn-sm ${publishedFilter === 'tt' ? 'active' : ''}" onclick="setPublishedFilter('tt')">TikTok</button>`;
+        } else if (accType === 'linkedin') {
+            filterButtons += `<button class="btn btn-sm ${publishedFilter === 'li' ? 'active' : ''}" onclick="setPublishedFilter('li')">LinkedIn</button>`;
+        } else if (accType === 'x') {
+            filterButtons += `<button class="btn btn-sm ${publishedFilter === 'x' ? 'active' : ''}" onclick="setPublishedFilter('x')">X</button>`;
+        }
+
         container.innerHTML = `<div class="tab-content active">
             <div class="published-toolbar">
                 <div class="published-filters">
-                    <button class="btn btn-sm ${publishedFilter === 'all' ? 'active' : ''}" onclick="setPublishedFilter('all')">Wszystkie (${videos.length + failed.length})</button>
-                    ${!isYT ? `<button class="btn btn-sm ${publishedFilter === 'ig' ? 'active' : ''}" onclick="setPublishedFilter('ig')">Instagram</button>
-                    <button class="btn btn-sm ${publishedFilter === 'fb' ? 'active' : ''}" onclick="setPublishedFilter('fb')">Facebook</button>` : ''}
-                    ${isYT ? `<button class="btn btn-sm ${publishedFilter === 'yt' ? 'active' : ''}" onclick="setPublishedFilter('yt')">YouTube</button>` : ''}
+                    ${filterButtons}
                 </div>
                 <div>
                     <select onchange="setPublishedSort(this.value)" style="background:var(--bg-input);border:1px solid var(--border);color:var(--text);padding:4px 8px;font-size:12px;border-radius:var(--radius)">
@@ -696,26 +777,13 @@ async function renderStories(container) {
 
 function renderUpload(container) {
     const acc = accounts.find(a => a.id === currentAccountId);
-    const isYT = acc?.type === 'youtube';
+    const accType = acc?.type || 'instagram_facebook';
 
-    const typeOptions = isYT
-        ? `<option value="short">Short</option><option value="video">Film</option>`
-        : `<option value="reel">Reel</option><option value="story">Story</option>`;
-
-    container.innerHTML = `<div class="tab-content active">
-        <div class="upload-area" id="upload-drop-area"
-             onclick="document.getElementById('upload-files').click()">
-            <div class="upload-area-icon">\u2B06</div>
-            <div class="upload-area-text">Kliknij lub przeci\u0105gnij pliki</div>
-            <div class="upload-area-hint">MP4, MOV, AVI, MKV, WEBM \u2022 max 500MB per plik</div>
-        </div>
-        <input type="file" id="upload-files" multiple accept="video/*,.txt,.srt" style="display:none"
-               onchange="handleFileSelect(this.files)">
-        <div class="form-group">
-            <label>Typ</label>
-            <select id="upload-type">${typeOptions}</select>
-        </div>
-        ${isYT ? `
+    let typeOptions = '';
+    let extraFields = '';
+    if (accType === 'youtube') {
+        typeOptions = `<option value="short">Short</option><option value="video">Film</option>`;
+        extraFields = `
         <div class="form-group">
             <label>Tytu\u0142 YouTube</label>
             <input type="text" id="upload-yt-title" placeholder="Tytu\u0142 filmu">
@@ -735,7 +803,45 @@ function renderUpload(container) {
                 <option value="unlisted">Niepubliczny</option>
                 <option value="private">Prywatny</option>
             </select>
-        </div>` : `
+        </div>`;
+    } else if (accType === 'tiktok') {
+        typeOptions = `<option value="video">Film (TikTok)</option><option value="short">Short</option>`;
+        extraFields = `
+        <div class="form-group">
+            <label>Opis TikTok (caption + hashtagi)</label>
+            <textarea id="upload-caption" rows="4" placeholder="Opis do filmu na TikToku..." maxlength="2200" data-max="2200"></textarea>
+            <div class="char-count" id="upload-char-count">0 / 2200</div>
+        </div>
+        <div class="form-group">
+            <label>Prywatno\u015b\u0107 TikTok</label>
+            <select id="upload-tt-privacy">
+                <option value="">Domy\u015blne konta (${esc(acc?.tt_privacy_level || 'PUBLIC_TO_EVERYONE')})</option>
+                <option value="PUBLIC_TO_EVERYONE">Publiczny (PUBLIC_TO_EVERYONE)</option>
+                <option value="MUTUAL_FOLLOW_FRIENDS">Znajomi (MUTUAL_FOLLOW_FRIENDS)</option>
+                <option value="FOLLOWER_OF_CREATOR">Obserwuj\u0105cy (FOLLOWER_OF_CREATOR)</option>
+                <option value="SELF_ONLY">Tylko ja (SELF_ONLY)</option>
+            </select>
+        </div>`;
+    } else if (accType === 'linkedin') {
+        typeOptions = `<option value="video">Film (LinkedIn)</option>`;
+        extraFields = `
+        <div class="form-group">
+            <label>Tre\u015b\u0107 posta LinkedIn</label>
+            <textarea id="upload-caption" rows="5" placeholder="Tre\u015b\u0107 posta na LinkedIn..." maxlength="3000" data-max="3000"></textarea>
+            <div class="char-count" id="upload-char-count">0 / 3000</div>
+        </div>`;
+    } else if (accType === 'x') {
+        const xMax = acc?.x_long_posts ? 25000 : 280;
+        typeOptions = `<option value="video">Film (X)</option>`;
+        extraFields = `
+        <div class="form-group">
+            <label>Tre\u015b\u0107 posta X (Twitter)</label>
+            <textarea id="upload-caption" rows="4" placeholder="Tre\u015b\u0107 posta na X..." maxlength="${xMax}" data-max="${xMax}"></textarea>
+            <div class="char-count" id="upload-char-count">0 / ${xMax}</div>
+        </div>`;
+    } else {
+        typeOptions = `<option value="reel">Reel</option><option value="story">Story</option>`;
+        extraFields = `
         <div class="form-group">
             <label>Publikuj na</label>
             <div class="platform-toggles">
@@ -751,13 +857,29 @@ function renderUpload(container) {
         </div>
         <div class="form-group">
             <label>Opis Instagram (caption)</label>
-            <textarea id="upload-caption" rows="4" placeholder="Opis do posta na IG..." maxlength="2200"></textarea>
+            <textarea id="upload-caption" rows="4" placeholder="Opis do posta na IG..." maxlength="2200" data-max="2200"></textarea>
             <div class="char-count" id="upload-char-count">0 / 2200</div>
         </div>
         <div class="form-group">
             <label>Opis Facebook <span style="color:var(--text-muted)">(osobny, opcjonalnie)</span></label>
             <textarea id="upload-fb-title" rows="3" placeholder="Je\u015bli puste, u\u017cyje opisu z Instagrama..."></textarea>
-        </div>`}
+        </div>`;
+    }
+
+    container.innerHTML = `<div class="tab-content active">
+        <div class="upload-area" id="upload-drop-area"
+             onclick="document.getElementById('upload-files').click()">
+            <div class="upload-area-icon">\u2B06</div>
+            <div class="upload-area-text">Kliknij lub przeci\u0105gnij pliki</div>
+            <div class="upload-area-hint">MP4, MOV, AVI, MKV, WEBM \u2022 max 500MB per plik</div>
+        </div>
+        <input type="file" id="upload-files" multiple accept="video/*,.txt,.srt" style="display:none"
+               onchange="handleFileSelect(this.files)">
+        <div class="form-group">
+            <label>Typ</label>
+            <select id="upload-type">${typeOptions}</select>
+        </div>
+        ${extraFields}
         <div id="upload-file-list" class="upload-file-list"></div>
         <button class="btn btn-primary" id="upload-btn" onclick="doUpload()" style="display:none">Wgraj pliki</button>
     </div>`;
@@ -772,14 +894,15 @@ function renderUpload(container) {
     });
     dropArea.addEventListener('drop', e => handleFileSelect(e.dataTransfer.files));
 
-    // Char counter for IG/FB
+    // Char counter
     const captionEl = document.getElementById('upload-caption');
     if (captionEl) {
+        const maxLen = parseInt(captionEl.dataset.max || '2200', 10);
         captionEl.addEventListener('input', () => {
             const count = captionEl.value.length;
             const counter = document.getElementById('upload-char-count');
-            counter.textContent = `${count} / 2200`;
-            counter.classList.toggle('over', count > 2200);
+            counter.textContent = `${count} / ${maxLen}`;
+            counter.classList.toggle('over', count > maxLen);
         });
     }
 }
@@ -803,7 +926,7 @@ async function doUpload() {
 
     const videoType = document.getElementById('upload-type').value;
     const acc = accounts.find(a => a.id === currentAccountId);
-    const isYT = acc?.type === 'youtube';
+    const accType = acc?.type || 'instagram_facebook';
 
     const formData = new FormData();
     formData.append('video_type', videoType);
@@ -825,7 +948,7 @@ async function doUpload() {
         for (const videoId of uploadedIds) {
             const updateData = {};
 
-            if (isYT) {
+            if (accType === 'youtube') {
                 const ytTitle = document.getElementById('upload-yt-title')?.value;
                 const ytDesc = document.getElementById('upload-yt-desc')?.value;
                 const ytTags = document.getElementById('upload-yt-tags')?.value;
@@ -834,7 +957,7 @@ async function doUpload() {
                 if (ytDesc) updateData.yt_description = ytDesc;
                 if (ytTags) updateData.yt_tags = ytTags.split(',').map(t => t.trim()).filter(Boolean);
                 if (ytPrivacy) updateData.yt_privacy = ytPrivacy;
-            } else {
+            } else if (accType === 'instagram_facebook') {
                 const caption = document.getElementById('upload-caption')?.value;
                 if (caption) updateData.caption = caption;
                 const fbTitle = document.getElementById('upload-fb-title')?.value;
@@ -843,6 +966,13 @@ async function doUpload() {
                 const targetFb = document.getElementById('upload-target-fb');
                 if (targetIg) updateData.target_ig = targetIg.checked;
                 if (targetFb) updateData.target_fb = targetFb.checked;
+            } else {
+                const caption = document.getElementById('upload-caption')?.value;
+                if (caption) updateData.caption = caption;
+                if (accType === 'tiktok') {
+                    const ttPrivacy = document.getElementById('upload-tt-privacy')?.value;
+                    if (ttPrivacy) updateData.tt_privacy_level = ttPrivacy;
+                }
             }
 
             if (Object.keys(updateData).length) {
@@ -896,7 +1026,7 @@ async function renderSchedule(container) {
     try {
         const schedule = await api('GET', `/accounts/${currentAccountId}/schedule`);
         const acc = accounts.find(a => a.id === currentAccountId);
-        const isYT = acc?.type === 'youtube';
+        const isIGFB = acc?.type === 'instagram_facebook';
 
         const days = ['pon', 'wt', '\u015br', 'czw', 'pt', 'sob', 'nd'];
         const daysEn = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
@@ -942,7 +1072,7 @@ async function renderSchedule(container) {
                     <div class="schedule-hint" id="sched-summary"></div>
                 </div>`;
 
-        if (!isYT) {
+        if (isIGFB) {
             html += `<div class="schedule-row" style="margin-bottom:16px">
                 <div class="schedule-field">
                     <label>Platformy</label>
@@ -1200,6 +1330,9 @@ async function renderLogs(container) {
             const pCls = log.platform === 'instagram' ? 'ig'
                 : log.platform === 'facebook' || log.platform === 'facebook_comment' ? 'fb'
                 : log.platform === 'ig_story' || log.platform === 'fb_story' ? 'story'
+                : log.platform === 'tiktok' ? 'tt'
+                : log.platform === 'linkedin' ? 'li'
+                : log.platform === 'x' ? 'x'
                 : 'yt';
             html += `<tr>
                 <td>${fmtDate(log.created_at)}</td>
@@ -1220,7 +1353,8 @@ async function renderLogs(container) {
 async function renderSettings(container) {
     const acc = accounts.find(a => a.id === currentAccountId);
     if (!acc) return;
-    const isYT = acc.type === 'youtube';
+    const accType = acc.type;
+    const typeMeta = ACCOUNT_TYPE_META[accType] || ACCOUNT_TYPE_META.instagram_facebook;
 
     // Fetch actual tokens
     let tokens = {};
@@ -1235,14 +1369,31 @@ async function renderSettings(container) {
                 <label>Nazwa konta</label>
                 <input type="text" id="settings-name" value="${esc(acc.name)}" placeholder="Nazwa konta">
             </div>
-            <div class="setting-row"><span class="setting-label">Typ</span><span class="setting-value">${acc.type === 'youtube' ? 'YouTube' : 'Instagram + Facebook'}</span></div>
+            <div class="setting-row"><span class="setting-label">Typ</span><span class="setting-value">${esc(typeMeta.label)}</span></div>
             <div class="setting-row"><span class="setting-label">ID</span><span class="setting-value">${acc.id}</span></div>
             <div class="setting-row"><span class="setting-label">Utworzono</span><span class="setting-value">${fmtDate(acc.created_at)}</span></div>`;
 
-    if (isYT) {
+    if (accType === 'youtube') {
         html += `<div class="setting-row"><span class="setting-label">Kana\u0142</span><span class="setting-value">${esc(acc.yt_channel_name || '-')}</span></div>
             <div class="setting-row"><span class="setting-label">Channel ID</span><span class="setting-value">${esc(acc.yt_channel_id || '-')}</span></div>
             <div class="setting-row"><span class="setting-label">Subskrybenci</span><span class="setting-value">${fmtNum(acc.yt_subscribers)}</span></div>`;
+    } else if (accType === 'tiktok') {
+        html += `<div class="setting-row"><span class="setting-label">TikTok Username</span><span class="setting-value">${acc.tt_username ? '@' + esc(acc.tt_username) : '-'}</span></div>
+            <div class="setting-row"><span class="setting-label">Display Name</span><span class="setting-value">${esc(acc.tt_display_name || '-')}</span></div>
+            <div class="setting-row"><span class="setting-label">Open ID</span><span class="setting-value">${esc(acc.tt_open_id || '-')}</span></div>
+            <div class="setting-row"><span class="setting-label">Obserwuj\u0105cy</span><span class="setting-value">${fmtNum(acc.tt_followers)}</span></div>
+            <div class="setting-row"><span class="setting-label">Film\u00f3w</span><span class="setting-value">${fmtNum(acc.tt_video_count)}</span></div>`;
+    } else if (accType === 'linkedin') {
+        html += `<div class="setting-row"><span class="setting-label">Profil</span><span class="setting-value">${esc(acc.li_display_name || '-')}</span></div>
+            <div class="setting-row"><span class="setting-label">Person URN</span><span class="setting-value">${esc(acc.li_person_urn || '-')}</span></div>
+            <div class="setting-row"><span class="setting-label">Organization URN</span><span class="setting-value">${esc(acc.li_organization_urn || 'Brak (publikacja jako profil osobisty)')}</span></div>
+            <div class="setting-row"><span class="setting-label">Obserwuj\u0105cy</span><span class="setting-value">${fmtNum(acc.li_followers)}</span></div>`;
+    } else if (accType === 'x') {
+        html += `<div class="setting-row"><span class="setting-label">X Username</span><span class="setting-value">${acc.x_username ? '@' + esc(acc.x_username) : '-'}</span></div>
+            <div class="setting-row"><span class="setting-label">Display Name</span><span class="setting-value">${esc(acc.x_display_name || '-')}</span></div>
+            <div class="setting-row"><span class="setting-label">User ID</span><span class="setting-value">${esc(acc.x_user_id || '-')}</span></div>
+            <div class="setting-row"><span class="setting-label">Obserwuj\u0105cy</span><span class="setting-value">${fmtNum(acc.x_followers)}</span></div>
+            <div class="setting-row"><span class="setting-label">Post\u00f3w</span><span class="setting-value">${fmtNum(acc.x_tweet_count)}</span></div>`;
     } else {
         html += `<div class="setting-row"><span class="setting-label">IG Username</span><span class="setting-value">@${esc(acc.ig_username || '-')}</span></div>
             <div class="setting-row"><span class="setting-label">IG User ID</span><span class="setting-value">${esc(acc.ig_user_id || '-')}</span></div>
@@ -1254,12 +1405,79 @@ async function renderSettings(container) {
 
     html += `</div>
         <div class="settings-section">
-            <h3>Klucze API <button class="btn btn-sm" style="margin-left:8px" onclick="toggleTokenVisibility()">Poka\u017c / Ukryj</button></h3>`;
+            <h3>Klucze API i opcje publikacji <button class="btn btn-sm" style="margin-left:8px" onclick="toggleTokenVisibility()">Poka\u017c / Ukryj</button></h3>`;
 
-    if (isYT) {
+    if (accType === 'youtube') {
         html += tokenField('Client ID', 'settings-token', tokens.yt_client_id, 'OAuth Client ID', 'Google OAuth2 Client ID')
             + tokenField('Client Secret', 'settings-yt-secret', tokens.yt_client_secret, 'Client Secret')
             + tokenField('Refresh Token', 'settings-yt-refresh', tokens.yt_refresh_token, 'Refresh Token');
+    } else if (accType === 'tiktok') {
+        const priv = tokens.tt_privacy_level || acc.tt_privacy_level || 'PUBLIC_TO_EVERYONE';
+        html += tokenField('TikTok Client Key', 'settings-tt-key', tokens.tt_client_key, 'aw...', 'Client Key z TikTok for Developers')
+            + tokenField('TikTok Client Secret', 'settings-tt-secret', tokens.tt_client_secret, 'Client Secret')
+            + tokenField('Access Token', 'settings-tt-access', tokens.tt_access_token, 'act....', 'Uzupe\u0142niany automatycznie po OAuth')
+            + tokenField('Refresh Token', 'settings-tt-refresh', tokens.tt_refresh_token, 'rft....', 'Rotowany automatycznie przy od\u015bwie\u017caniu')
+            + `<div class="form-group">
+                <label>Domy\u015blna prywatno\u015b\u0107 film\u00f3w</label>
+                <select id="settings-tt-privacy">
+                    <option value="PUBLIC_TO_EVERYONE" ${priv === 'PUBLIC_TO_EVERYONE' ? 'selected' : ''}>Publiczny (PUBLIC_TO_EVERYONE)</option>
+                    <option value="MUTUAL_FOLLOW_FRIENDS" ${priv === 'MUTUAL_FOLLOW_FRIENDS' ? 'selected' : ''}>Znajomi (MUTUAL_FOLLOW_FRIENDS)</option>
+                    <option value="FOLLOWER_OF_CREATOR" ${priv === 'FOLLOWER_OF_CREATOR' ? 'selected' : ''}>Obserwuj\u0105cy (FOLLOWER_OF_CREATOR)</option>
+                    <option value="SELF_ONLY" ${priv === 'SELF_ONLY' ? 'selected' : ''}>Tylko ja (SELF_ONLY \u2014 wymagane dla niezweryfikowanych aplikacji)</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Ograniczenia interakcji TikTok</label>
+                <div class="platform-toggles">
+                    <label class="platform-toggle"><input type="checkbox" id="settings-tt-no-duet" ${acc.tt_disable_duet ? 'checked' : ''}> Wy\u0142\u0105cz Duet</label>
+                    <label class="platform-toggle"><input type="checkbox" id="settings-tt-no-stitch" ${acc.tt_disable_stitch ? 'checked' : ''}> Wy\u0142\u0105cz Stitch</label>
+                    <label class="platform-toggle"><input type="checkbox" id="settings-tt-no-comment" ${acc.tt_disable_comment ? 'checked' : ''}> Wy\u0142\u0105cz komentarze</label>
+                </div>
+            </div>`;
+    } else if (accType === 'linkedin') {
+        const vis = tokens.li_visibility || acc.li_visibility || 'PUBLIC';
+        html += tokenField('LinkedIn Client ID', 'settings-li-client-id', tokens.li_client_id, 'Client ID', 'Z LinkedIn Developers Portal')
+            + tokenField('LinkedIn Client Secret', 'settings-li-client-secret', tokens.li_client_secret, 'Client Secret')
+            + tokenField('Access Token', 'settings-li-access', tokens.li_access_token, 'AQV...', 'Uzupe\u0142niany automatycznie po OAuth')
+            + tokenField('Refresh Token', 'settings-li-refresh', tokens.li_refresh_token, 'Refresh Token (je\u015bli dost\u0119pny)')
+            + `<div class="form-group">
+                <label>Person URN <span style="color:var(--text-muted)">(pobierany przez OAuth)</span></label>
+                <div class="token-input-row">
+                    <input type="text" id="settings-li-person-urn" value="${esc(tokens.li_person_urn || '')}"
+                           placeholder="urn:li:person:xxxxxxxx" style="font-family:var(--font-mono);flex:1">
+                    <button class="btn btn-sm btn-copy" onclick="copyField('settings-li-person-urn')" title="Kopiuj">Kopiuj</button>
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Organization URN <span style="color:var(--text-muted)">(opcjonalnie \u2014 dla strony firmowej)</span></label>
+                <div class="token-input-row">
+                    <input type="text" id="settings-li-org-urn" value="${esc(tokens.li_organization_urn || '')}"
+                           placeholder="urn:li:organization:12345678" style="font-family:var(--font-mono);flex:1">
+                    <button class="btn btn-sm btn-copy" onclick="copyField('settings-li-org-urn')" title="Kopiuj">Kopiuj</button>
+                </div>
+                <div class="form-hint">Je\u015bli ustawione, posty publikowane s\u0105 jako strona firmowa (wymaga uprawnie\u0144 w_organization_social). Zostaw puste dla profilu osobistego.</div>
+            </div>
+            <div class="form-group">
+                <label>Widoczno\u015b\u0107 post\u00f3w</label>
+                <select id="settings-li-visibility">
+                    <option value="PUBLIC" ${vis === 'PUBLIC' ? 'selected' : ''}>Publiczny (PUBLIC)</option>
+                    <option value="CONNECTIONS" ${vis === 'CONNECTIONS' ? 'selected' : ''}>Tylko kontakty (CONNECTIONS)</option>
+                </select>
+            </div>`;
+    } else if (accType === 'x') {
+        html += tokenField('X OAuth 2.0 Client ID', 'settings-x-client-id', tokens.x_client_id, 'Client ID', 'OAuth 2.0 Client ID z X Developer Portal')
+            + tokenField('X Client Secret', 'settings-x-client-secret', tokens.x_client_secret, 'Client Secret (opcjonalny dla aplikacji publicznych PKCE)')
+            + tokenField('Access Token', 'settings-x-access', tokens.x_access_token, 'Access Token', 'Uzupe\u0142niany automatycznie po OAuth')
+            + tokenField('Refresh Token', 'settings-x-refresh', tokens.x_refresh_token, 'Refresh Token', 'Wymaga scope offline.access; rotowany automatycznie')
+            + `<div class="form-group">
+                <label>Limit d\u0142ugo\u015bci posta</label>
+                <div class="platform-toggles">
+                    <label class="platform-toggle">
+                        <input type="checkbox" id="settings-x-long-posts" ${acc.x_long_posts ? 'checked' : ''}>
+                        X Premium (d\u0142ugie posty do 25 000 znak\u00f3w)
+                    </label>
+                </div>
+            </div>`;
     } else {
         html += tokenField('Facebook Access Token', 'settings-token', tokens.fb_access_token, 'EAAx...', 'Page Access Token z Graph API')
             + `<div class="form-group">
@@ -1283,15 +1501,44 @@ async function renderSettings(container) {
     html += `<button class="btn btn-primary" onclick="saveAccountSettings()">Zapisz</button>
         </div>`;
 
-    // YouTube OAuth section
-    if (isYT) {
+    // OAuth 2.0 sections
+    if (accType === 'youtube') {
         html += `<div class="settings-section">
             <h3>Autoryzacja YouTube</h3>
             <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
-                Aby po\u0142\u0105czy\u0107 konto YouTube, musisz przej\u015b\u0107 przez autoryzacj\u0119 OAuth2 w Google.
-                Upewnij si\u0119, \u017ce Client ID i Secret s\u0105 zapisane powy\u017cej, a nast\u0119pnie kliknij przycisk.
+                Aby po\u0142\u0105czy\u0107 konto YouTube, zapisz Client ID i Secret powy\u017cej, a nast\u0119pnie kliknij przycisk.
             </p>
-            <button class="btn btn-primary" onclick="startYouTubeOAuth(${acc.id})">Autoryzuj przez Google</button>
+            <button class="btn btn-primary" onclick="startPlatformOAuth('youtube', ${acc.id})">Autoryzuj przez Google</button>
+        </div>`;
+    } else if (accType === 'tiktok') {
+        html += `<div class="settings-section">
+            <h3>Autoryzacja TikTok (OAuth 2.0 PKCE)</h3>
+            <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
+                Zapisz Client Key i Client Secret powy\u017cej (oraz ustaw Redirect URI w TikTok Developers Portal), a nast\u0119pnie przejd\u017a przez autoryzacj\u0119.
+            </p>
+            <button class="btn btn-primary" onclick="startPlatformOAuth('tiktok', ${acc.id})">Autoryzuj przez TikTok</button>
+        </div>`;
+    } else if (accType === 'linkedin') {
+        html += `<div class="settings-section">
+            <h3>Autoryzacja LinkedIn (OAuth 2.0)</h3>
+            <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
+                Zapisz Client ID i Client Secret powy\u017cej, a nast\u0119pnie po\u0142\u0105cz konto przez LinkedIn OAuth.
+            </p>
+            <div class="form-group">
+                <label class="platform-toggle">
+                    <input type="checkbox" id="li-oauth-include-org" ${acc.li_organization_urn ? 'checked' : ''}>
+                    Uwzgl\u0119dnij uprawnienia strony firmowej (r_organization_social, w_organization_social)
+                </label>
+            </div>
+            <button class="btn btn-primary" onclick="startLinkedInOAuth(${acc.id})">Autoryzuj przez LinkedIn</button>
+        </div>`;
+    } else if (accType === 'x') {
+        html += `<div class="settings-section">
+            <h3>Autoryzacja X (OAuth 2.0 PKCE)</h3>
+            <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
+                Zapisz Client ID (i opcjonalnie Client Secret dla aplikacji poufnej) powy\u017cej, a nast\u0119pnie po\u0142\u0105cz konto X.
+            </p>
+            <button class="btn btn-primary" onclick="startPlatformOAuth('x', ${acc.id})">Autoryzuj przez X</button>
         </div>`;
     }
 
@@ -1299,7 +1546,7 @@ async function renderSettings(container) {
     html += `<div class="settings-section">
         <h3>Synchronizacja</h3>
         <p style="font-size:12px;color:var(--text-dim);margin-bottom:12px">
-            Pobierz list\u0119 opublikowanych film\u00f3w z ${isYT ? 'YouTube' : 'Instagrama i Facebooka'} i zapisz w bazie danych.
+            Pobierz list\u0119 opublikowanych film\u00f3w z ${esc(typeMeta.syncLabel)} i zapisz w bazie danych.
         </p>
         <button class="btn" onclick="syncPublished(${acc.id})">Pobierz opublikowane filmy</button>
     </div>`;
@@ -1350,21 +1597,60 @@ function toggleTokenVisibility() {
 
 async function saveAccountSettings() {
     const acc = accounts.find(a => a.id === currentAccountId);
-    const isYT = acc?.type === 'youtube';
+    const accType = acc?.type || 'instagram_facebook';
     const data = {};
 
     const name = document.getElementById('settings-name')?.value?.trim();
     if (name && name !== acc.name) data.name = name;
 
-    if (isYT) {
-        const clientId = document.getElementById('settings-token').value;
-        const clientSecret = document.getElementById('settings-yt-secret').value;
-        const refreshToken = document.getElementById('settings-yt-refresh').value;
+    if (accType === 'youtube') {
+        const clientId = document.getElementById('settings-token')?.value;
+        const clientSecret = document.getElementById('settings-yt-secret')?.value;
+        const refreshToken = document.getElementById('settings-yt-refresh')?.value;
         if (clientId) data.yt_client_id = clientId;
         if (clientSecret) data.yt_client_secret = clientSecret;
         if (refreshToken) data.yt_refresh_token = refreshToken;
+    } else if (accType === 'tiktok') {
+        const key = document.getElementById('settings-tt-key')?.value?.trim();
+        const secret = document.getElementById('settings-tt-secret')?.value?.trim();
+        const access = document.getElementById('settings-tt-access')?.value?.trim();
+        const refresh = document.getElementById('settings-tt-refresh')?.value?.trim();
+        const privacy = document.getElementById('settings-tt-privacy')?.value;
+        if (key) data.tt_client_key = key;
+        if (secret) data.tt_client_secret = secret;
+        if (access) data.tt_access_token = access;
+        if (refresh) data.tt_refresh_token = refresh;
+        if (privacy) data.tt_privacy_level = privacy;
+        data.tt_disable_duet = document.getElementById('settings-tt-no-duet')?.checked ?? false;
+        data.tt_disable_stitch = document.getElementById('settings-tt-no-stitch')?.checked ?? false;
+        data.tt_disable_comment = document.getElementById('settings-tt-no-comment')?.checked ?? false;
+    } else if (accType === 'linkedin') {
+        const clientId = document.getElementById('settings-li-client-id')?.value?.trim();
+        const clientSecret = document.getElementById('settings-li-client-secret')?.value?.trim();
+        const access = document.getElementById('settings-li-access')?.value?.trim();
+        const refresh = document.getElementById('settings-li-refresh')?.value?.trim();
+        const personUrn = document.getElementById('settings-li-person-urn')?.value?.trim();
+        const orgUrn = document.getElementById('settings-li-org-urn')?.value?.trim();
+        const visibility = document.getElementById('settings-li-visibility')?.value;
+        if (clientId) data.li_client_id = clientId;
+        if (clientSecret) data.li_client_secret = clientSecret;
+        if (access) data.li_access_token = access;
+        if (refresh) data.li_refresh_token = refresh;
+        if (personUrn !== undefined && personUrn !== (acc.li_person_urn || '')) data.li_person_urn = personUrn;
+        if (orgUrn !== undefined && orgUrn !== (acc.li_organization_urn || '')) data.li_organization_urn = orgUrn;
+        if (visibility) data.li_visibility = visibility;
+    } else if (accType === 'x') {
+        const clientId = document.getElementById('settings-x-client-id')?.value?.trim();
+        const clientSecret = document.getElementById('settings-x-client-secret')?.value?.trim();
+        const access = document.getElementById('settings-x-access')?.value?.trim();
+        const refresh = document.getElementById('settings-x-refresh')?.value?.trim();
+        if (clientId) data.x_client_id = clientId;
+        if (clientSecret) data.x_client_secret = clientSecret;
+        if (access) data.x_access_token = access;
+        if (refresh) data.x_refresh_token = refresh;
+        data.x_long_posts = document.getElementById('settings-x-long-posts')?.checked ?? false;
     } else {
-        const token = document.getElementById('settings-token').value;
+        const token = document.getElementById('settings-token')?.value;
         const fbPageId = document.getElementById('settings-fb-page-id')?.value;
         const igUserId = document.getElementById('settings-ig-user-id')?.value;
         if (token) data.fb_access_token = token;
@@ -1504,10 +1790,10 @@ function showCopyDropdown(event, videoId) {
         dd.innerHTML = '<div class="copy-dropdown-item" style="color:var(--text-muted)">Brak innych kont</div>';
     } else {
         otherAccounts.forEach(a => {
-            const typeTag = a.type === 'youtube' ? 'YT' : 'IG+FB';
+            const meta = ACCOUNT_TYPE_META[a.type] || ACCOUNT_TYPE_META.instagram_facebook;
             const item = document.createElement('div');
             item.className = 'copy-dropdown-item';
-            item.innerHTML = `<span>${esc(a.name)}</span> <span class="copy-type-tag ${a.type === 'youtube' ? 'yt' : 'igfb'}">${typeTag}</span>`;
+            item.innerHTML = `<span>${esc(a.name)}</span> <span class="copy-type-tag ${meta.cls}">${meta.shortTag}</span>`;
             item.onclick = (e) => { e.stopPropagation(); copyVideoToAccount(videoId, a.id); dd.remove(); };
             dd.appendChild(item);
         });
@@ -1608,9 +1894,17 @@ async function renderComments(container) {
                 return '';
             };
 
+            const platformBadgeMap = {
+                youtube: ['yt', 'YT'],
+                instagram: ['ig', 'IG'],
+                facebook: ['fb', 'FB'],
+                tiktok: ['tt', 'TT'],
+                linkedin: ['li', 'LI'],
+                x: ['x', 'X'],
+            };
+
             for (const [vid, group] of Object.entries(byVideo)) {
-                const platBadge = group.platform === 'youtube' ? 'yt' : group.platform === 'instagram' ? 'ig' : 'fb';
-                const platLabel = group.platform === 'youtube' ? 'YT' : group.platform === 'instagram' ? 'IG' : 'FB';
+                const [platBadge, platLabel] = platformBadgeMap[group.platform] || ['fb', 'FB'];
                 const groupUrl = safeUrl(fixGroupUrl(group.url, group.platform));
                 html += `<div class="comment-group">
                     <div class="comment-video-header">
@@ -1634,6 +1928,8 @@ async function renderComments(container) {
                         commentLink = videoFullUrl + '&lc=' + encodeURIComponent(c.platform_comment_id);
                     } else if (c.platform === 'facebook' && c.platform_comment_id) {
                         commentLink = 'https://www.facebook.com/' + encodeURIComponent(c.platform_comment_id);
+                    } else if (c.platform === 'x' && c.platform_comment_id) {
+                        commentLink = 'https://x.com/i/web/status/' + encodeURIComponent(c.platform_comment_id);
                     } else if (videoFullUrl) {
                         commentLink = videoFullUrl;
                     }
@@ -1676,7 +1972,7 @@ async function fetchComments() {
     try {
         toast('Pobieranie komentarzy...', 'info');
         const { job_id } = await api('POST', `/accounts/${currentAccountId}/comments/fetch`);
-        pollJob(job_id, () => { toast('Komentarze pobrane', 'success'); switchTab('comments'); });
+        pollJob(job_id, (job) => { toast(job.progress || 'Komentarze pobrane', 'success'); switchTab('comments'); });
     } catch (e) { toast('Błąd: ' + e.message, 'error'); }
 }
 
@@ -1953,14 +2249,14 @@ async function showEditVideoModal(videoId) {
     try {
         const video = await api('GET', `/videos/${videoId}`);
         const acc = accounts.find(a => a.id === video.account_id);
-        const isYT = acc?.type === 'youtube';
+        const accType = acc?.type || 'instagram_facebook';
 
         let body = `<div class="form-group">
             <label>Tytu\u0142</label>
             <input type="text" id="edit-title" value="${esc(video.title || '')}">
         </div>`;
 
-        if (isYT) {
+        if (accType === 'youtube') {
             const parsedTags = (() => {
                 try {
                     const p = JSON.parse(video.yt_tags || '[]');
@@ -1994,6 +2290,54 @@ async function showEditVideoModal(videoId) {
                     <option value="video" ${video.video_type === 'video' ? 'selected' : ''}>Film</option>
                 </select>
             </div>`;
+        } else if (accType === 'tiktok') {
+            body += `<div class="form-group">
+                <label>Opis TikTok (caption)</label>
+                <textarea id="edit-caption" rows="6" maxlength="2200" data-max="2200">${esc(video.caption || '')}</textarea>
+                <div class="char-count" id="edit-char-count">${(video.caption || '').length} / 2200</div>
+            </div>
+            <div class="form-group">
+                <label>Prywatno\u015b\u0107 TikTok</label>
+                <select id="edit-tt-privacy">
+                    <option value="" ${!video.tt_privacy_level ? 'selected' : ''}>Domy\u015blne konta (${esc(acc?.tt_privacy_level || 'PUBLIC_TO_EVERYONE')})</option>
+                    <option value="PUBLIC_TO_EVERYONE" ${video.tt_privacy_level === 'PUBLIC_TO_EVERYONE' ? 'selected' : ''}>Publiczny (PUBLIC_TO_EVERYONE)</option>
+                    <option value="MUTUAL_FOLLOW_FRIENDS" ${video.tt_privacy_level === 'MUTUAL_FOLLOW_FRIENDS' ? 'selected' : ''}>Znajomi (MUTUAL_FOLLOW_FRIENDS)</option>
+                    <option value="FOLLOWER_OF_CREATOR" ${video.tt_privacy_level === 'FOLLOWER_OF_CREATOR' ? 'selected' : ''}>Obserwuj\u0105cy (FOLLOWER_OF_CREATOR)</option>
+                    <option value="SELF_ONLY" ${video.tt_privacy_level === 'SELF_ONLY' ? 'selected' : ''}>Tylko ja (SELF_ONLY)</option>
+                </select>
+            </div>
+            <div class="form-group">
+                <label>Typ</label>
+                <select id="edit-type">
+                    <option value="video" ${video.video_type === 'video' ? 'selected' : ''}>Film (TikTok)</option>
+                    <option value="short" ${video.video_type === 'short' ? 'selected' : ''}>Short</option>
+                </select>
+            </div>`;
+        } else if (accType === 'linkedin') {
+            body += `<div class="form-group">
+                <label>Tre\u015b\u0107 posta LinkedIn</label>
+                <textarea id="edit-caption" rows="6" maxlength="3000" data-max="3000">${esc(video.caption || '')}</textarea>
+                <div class="char-count" id="edit-char-count">${(video.caption || '').length} / 3000</div>
+            </div>
+            <div class="form-group">
+                <label>Typ</label>
+                <select id="edit-type">
+                    <option value="video" ${video.video_type === 'video' ? 'selected' : ''}>Film (LinkedIn)</option>
+                </select>
+            </div>`;
+        } else if (accType === 'x') {
+            const xMax = acc?.x_long_posts ? 25000 : 280;
+            body += `<div class="form-group">
+                <label>Tre\u015b\u0107 posta X (Twitter)</label>
+                <textarea id="edit-caption" rows="5" maxlength="${xMax}" data-max="${xMax}">${esc(video.caption || '')}</textarea>
+                <div class="char-count" id="edit-char-count">${(video.caption || '').length} / ${xMax}</div>
+            </div>
+            <div class="form-group">
+                <label>Typ</label>
+                <select id="edit-type">
+                    <option value="video" ${video.video_type === 'video' ? 'selected' : ''}>Film (X)</option>
+                </select>
+            </div>`;
         } else {
             body += `<div class="form-group">
                 <label>Publikuj na</label>
@@ -2018,7 +2362,7 @@ async function showEditVideoModal(videoId) {
             </div>
             <div class="form-group">
                 <label>Opis Instagram (caption)</label>
-                <textarea id="edit-caption" rows="6" maxlength="2200">${esc(video.caption || '')}</textarea>
+                <textarea id="edit-caption" rows="6" maxlength="2200" data-max="2200">${esc(video.caption || '')}</textarea>
                 <div class="char-count" id="edit-char-count">${(video.caption || '').length} / 2200</div>
             </div>
             <div class="form-group">
@@ -2035,7 +2379,7 @@ async function showEditVideoModal(videoId) {
         }
 
         // Source film + FB comment (only meaningful for IG+FB reels — comment is posted on FB)
-        if (!isYT) {
+        if (accType === 'instagram_facebook') {
             let filmsForSelect = [];
             try { filmsForSelect = await api('GET', '/films/for-select'); } catch {}
             const filmOptions = ['<option value="">-- nie powi\u0105zany z d\u0142ugim filmem --</option>']
@@ -2072,11 +2416,12 @@ async function showEditVideoModal(videoId) {
         // Char counter
         const captionEl = document.getElementById('edit-caption');
         if (captionEl) {
+            const maxLen = parseInt(captionEl.dataset.max || '2200', 10);
             captionEl.addEventListener('input', () => {
                 const c = captionEl.value.length;
                 const counter = document.getElementById('edit-char-count');
-                counter.textContent = `${c} / 2200`;
-                counter.classList.toggle('over', c > 2200);
+                counter.textContent = `${c} / ${maxLen}`;
+                counter.classList.toggle('over', c > maxLen);
             });
         }
     } catch (e) {
@@ -2106,6 +2451,12 @@ async function saveVideoEdit(videoId) {
 
     const ytPrivacy = document.getElementById('edit-yt-privacy')?.value;
     if (ytPrivacy) data.yt_privacy = ytPrivacy;
+
+    // TikTok per-video privacy override
+    const ttPrivacy = document.getElementById('edit-tt-privacy');
+    if (ttPrivacy) {
+        data.tt_privacy_level = ttPrivacy.value || null;
+    }
 
     // IG+FB platform targeting
     const targetIg = document.getElementById('edit-target-ig');
@@ -2163,11 +2514,14 @@ function showAddAccountModal() {
             <select id="new-acc-type" onchange="toggleAccountFields()">
                 <option value="instagram_facebook">Instagram + Facebook</option>
                 <option value="youtube">YouTube</option>
+                <option value="tiktok">TikTok</option>
+                <option value="linkedin">LinkedIn</option>
+                <option value="x">X (Twitter)</option>
             </select>
         </div>
         <div class="form-group">
             <label>Nazwa</label>
-            <input type="text" id="new-acc-name" placeholder="np. Role Playing Live">
+            <input type="text" id="new-acc-name" placeholder="np. Moja Marka">
         </div>
         <div id="igfb-fields">
             <div class="form-group">
@@ -2188,7 +2542,68 @@ function showAddAccountModal() {
             <div class="form-group">
                 <label>Refresh Token</label>
                 <input type="password" id="new-acc-yt-refresh" placeholder="1//...">
-                <div class="form-hint">Mo\u017cesz skonfigurowa\u0107 p\u00f3\u017aniej w Ustawieniach.</div>
+                <div class="form-hint">Mo\u017cesz skonfigurowa\u0107 i autoryzowa\u0107 p\u00f3\u017aniej w Ustawieniach.</div>
+            </div>
+        </div>
+        <div id="tt-fields" style="display:none">
+            <div class="form-group">
+                <label>TikTok Client Key <span style="color:var(--text-muted)">(opcjonalnie)</span></label>
+                <input type="text" id="new-acc-tt-key" placeholder="aw...">
+            </div>
+            <div class="form-group">
+                <label>TikTok Client Secret</label>
+                <input type="password" id="new-acc-tt-secret" placeholder="Client Secret">
+            </div>
+            <div class="form-group">
+                <label>Access Token <span style="color:var(--text-muted)">(lub autoryzuj przez OAuth w Ustawieniach)</span></label>
+                <input type="password" id="new-acc-tt-access" placeholder="act....">
+            </div>
+            <div class="form-group">
+                <label>Domy\u015blna prywatno\u015b\u0107</label>
+                <select id="new-acc-tt-privacy">
+                    <option value="PUBLIC_TO_EVERYONE">Publiczny (PUBLIC_TO_EVERYONE)</option>
+                    <option value="MUTUAL_FOLLOW_FRIENDS">Znajomi (MUTUAL_FOLLOW_FRIENDS)</option>
+                    <option value="FOLLOWER_OF_CREATOR">Obserwuj\u0105cy (FOLLOWER_OF_CREATOR)</option>
+                    <option value="SELF_ONLY">Tylko ja (SELF_ONLY)</option>
+                </select>
+            </div>
+        </div>
+        <div id="li-fields" style="display:none">
+            <div class="form-group">
+                <label>LinkedIn Client ID <span style="color:var(--text-muted)">(opcjonalnie)</span></label>
+                <input type="text" id="new-acc-li-client" placeholder="Client ID">
+            </div>
+            <div class="form-group">
+                <label>LinkedIn Client Secret</label>
+                <input type="password" id="new-acc-li-secret" placeholder="Client Secret">
+            </div>
+            <div class="form-group">
+                <label>Access Token <span style="color:var(--text-muted)">(lub autoryzuj przez OAuth w Ustawieniach)</span></label>
+                <input type="password" id="new-acc-li-access" placeholder="AQV...">
+            </div>
+            <div class="form-group">
+                <label>Organization URN <span style="color:var(--text-muted)">(opcjonalnie \u2014 zostaw puste dla profilu osobistego)</span></label>
+                <input type="text" id="new-acc-li-org" placeholder="urn:li:organization:12345678">
+            </div>
+        </div>
+        <div id="x-fields" style="display:none">
+            <div class="form-group">
+                <label>X OAuth 2.0 Client ID <span style="color:var(--text-muted)">(opcjonalnie)</span></label>
+                <input type="text" id="new-acc-x-client" placeholder="Client ID">
+            </div>
+            <div class="form-group">
+                <label>X Client Secret <span style="color:var(--text-muted)">(opcjonalnie dla aplikacji PKCE)</span></label>
+                <input type="password" id="new-acc-x-secret" placeholder="Client Secret">
+            </div>
+            <div class="form-group">
+                <label>Access Token <span style="color:var(--text-muted)">(lub autoryzuj przez OAuth w Ustawieniach)</span></label>
+                <input type="password" id="new-acc-x-access" placeholder="Access Token">
+            </div>
+            <div class="form-group">
+                <label class="platform-toggle">
+                    <input type="checkbox" id="new-acc-x-long-posts">
+                    X Premium (d\u0142ugie posty do 25 000 znak\u00f3w)
+                </label>
             </div>
         </div>`;
 
@@ -2201,6 +2616,9 @@ function toggleAccountFields() {
     const type = document.getElementById('new-acc-type').value;
     document.getElementById('igfb-fields').style.display = type === 'instagram_facebook' ? 'block' : 'none';
     document.getElementById('yt-fields').style.display = type === 'youtube' ? 'block' : 'none';
+    document.getElementById('tt-fields').style.display = type === 'tiktok' ? 'block' : 'none';
+    document.getElementById('li-fields').style.display = type === 'linkedin' ? 'block' : 'none';
+    document.getElementById('x-fields').style.display = type === 'x' ? 'block' : 'none';
 }
 
 async function createAccount() {
@@ -2212,13 +2630,39 @@ async function createAccount() {
     if (type === 'instagram_facebook') {
         const token = document.getElementById('new-acc-fb-token').value.trim();
         if (token) data.fb_access_token = token;
-    } else {
+    } else if (type === 'youtube') {
         const clientId = document.getElementById('new-acc-yt-client').value.trim();
         const secret = document.getElementById('new-acc-yt-secret').value.trim();
         const refresh = document.getElementById('new-acc-yt-refresh').value.trim();
         if (clientId) data.yt_client_id = clientId;
         if (secret) data.yt_client_secret = secret;
         if (refresh) data.yt_refresh_token = refresh;
+    } else if (type === 'tiktok') {
+        const key = document.getElementById('new-acc-tt-key').value.trim();
+        const secret = document.getElementById('new-acc-tt-secret').value.trim();
+        const access = document.getElementById('new-acc-tt-access').value.trim();
+        const privacy = document.getElementById('new-acc-tt-privacy').value;
+        if (key) data.tt_client_key = key;
+        if (secret) data.tt_client_secret = secret;
+        if (access) data.tt_access_token = access;
+        if (privacy) data.tt_privacy_level = privacy;
+    } else if (type === 'linkedin') {
+        const clientId = document.getElementById('new-acc-li-client').value.trim();
+        const secret = document.getElementById('new-acc-li-secret').value.trim();
+        const access = document.getElementById('new-acc-li-access').value.trim();
+        const orgUrn = document.getElementById('new-acc-li-org').value.trim();
+        if (clientId) data.li_client_id = clientId;
+        if (secret) data.li_client_secret = secret;
+        if (access) data.li_access_token = access;
+        if (orgUrn) data.li_organization_urn = orgUrn;
+    } else if (type === 'x') {
+        const clientId = document.getElementById('new-acc-x-client').value.trim();
+        const secret = document.getElementById('new-acc-x-secret').value.trim();
+        const access = document.getElementById('new-acc-x-access').value.trim();
+        if (clientId) data.x_client_id = clientId;
+        if (secret) data.x_client_secret = secret;
+        if (access) data.x_access_token = access;
+        data.x_long_posts = document.getElementById('new-acc-x-long-posts')?.checked ?? false;
     }
 
     try {
@@ -2258,18 +2702,28 @@ function confirmDeleteAccount(accountId) {
     });
 }
 
-// ── YouTube OAuth & Sync ───────────────────────────────────────────
+// ── Platform OAuth & Sync ──────────────────────────────────────────
 
-async function startYouTubeOAuth(accountId) {
+async function startPlatformOAuth(provider, accountId, extraQuery = '') {
+    const labels = { youtube: 'Google', tiktok: 'TikTok', linkedin: 'LinkedIn', x: 'X' };
     try {
-        const result = await api('GET', `/youtube/oauth/start?account_id=${accountId}`);
+        const result = await api('GET', `/${provider}/oauth/start?account_id=${accountId}${extraQuery}`);
         if (result.url) {
-            toast('Przekierowanie do Google...', 'info');
+            toast(`Przekierowanie do ${labels[provider] || provider}...`, 'info');
             window.open(result.url, '_self');
         }
     } catch (e) {
         toast('B\u0142\u0105d: ' + e.message, 'error');
     }
+}
+
+async function startYouTubeOAuth(accountId) {
+    return startPlatformOAuth('youtube', accountId);
+}
+
+async function startLinkedInOAuth(accountId) {
+    const includeOrg = document.getElementById('li-oauth-include-org')?.checked ? '&include_org=true' : '';
+    return startPlatformOAuth('linkedin', accountId, includeOrg);
 }
 
 async function syncPublished(accountId) {
@@ -2353,8 +2807,15 @@ document.addEventListener('DOMContentLoaded', () => {
             showApp();
             loadAccounts();
             // Handle OAuth success redirect
-            if (window.location.hash === '#oauth-success') {
-                toast('YouTube OAuth zako\u0144czony pomy\u015blnie!', 'success');
+            const oauthMessages = {
+                '#oauth-success': 'YouTube OAuth zako\u0144czony pomy\u015blnie!',
+                '#oauth-success-youtube': 'YouTube OAuth zako\u0144czony pomy\u015blnie!',
+                '#oauth-success-tiktok': 'TikTok OAuth zako\u0144czony pomy\u015blnie!',
+                '#oauth-success-linkedin': 'LinkedIn OAuth zako\u0144czony pomy\u015blnie!',
+                '#oauth-success-x': 'X (Twitter) OAuth zako\u0144czony pomy\u015blnie!',
+            };
+            if (oauthMessages[window.location.hash]) {
+                toast(oauthMessages[window.location.hash], 'success');
                 window.location.hash = '';
             }
         }).catch(() => showLogin());

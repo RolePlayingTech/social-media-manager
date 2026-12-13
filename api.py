@@ -3,6 +3,8 @@ Social Media Manager - API
 FastAPI backend for managing social media accounts, videos, films, comments, and publishing.
 """
 
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +19,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -103,6 +105,14 @@ if sched.TIMEZONE != TIMEZONE:
     sched.scheduler.configure(timezone=TIMEZONE)
 
 YT_REDIRECT_URI = os.environ.get("SMM_YT_REDIRECT_URI", "http://localhost:8902/api/youtube/oauth/callback")
+_api_callback_base = (
+    YT_REDIRECT_URI.rsplit("/youtube/oauth/callback", 1)[0]
+    if "/youtube/oauth/callback" in YT_REDIRECT_URI
+    else "http://localhost:8902/api"
+)
+TT_REDIRECT_URI = os.environ.get("SMM_TT_REDIRECT_URI", f"{_api_callback_base}/tiktok/oauth/callback")
+LI_REDIRECT_URI = os.environ.get("SMM_LI_REDIRECT_URI", f"{_api_callback_base}/linkedin/oauth/callback")
+X_REDIRECT_URI = os.environ.get("SMM_X_REDIRECT_URI", f"{_api_callback_base}/x/oauth/callback")
 _default_dashboard = "/social-admin-v2/" if "/social-admin-v2/" in YT_REDIRECT_URI else "/"
 DASHBOARD_URL = os.environ.get("SMM_DASHBOARD_URL", _default_dashboard)
 
@@ -146,14 +156,37 @@ def _prune_jobs(store: dict, max_size: int = 50, keep: int = 20) -> None:
             store.pop(old_key, None)
 
 
+_SECRET_ACCOUNT_FIELDS = (
+    "fb_access_token",
+    "yt_client_secret", "yt_refresh_token",
+    "tt_client_secret", "tt_access_token", "tt_refresh_token",
+    "li_client_secret", "li_access_token", "li_refresh_token",
+    "x_client_secret", "x_access_token", "x_refresh_token",
+)
+
+
 def _mask_account_secrets(account: dict | None) -> dict | None:
     if not account:
         return account
     masked = dict(account)
-    for key in ("fb_access_token", "yt_client_secret", "yt_refresh_token"):
+    for key in _SECRET_ACCOUNT_FIELDS:
         if masked.get(key):
             masked[key] = "***configured***"
     return masked
+
+
+def _generate_pkce() -> tuple[str, str]:
+    """Generate (code_verifier, code_challenge) for OAuth 2.0 PKCE (S256)."""
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _oauth_success_redirect(provider: str = "") -> RedirectResponse:
+    suffix = f"#oauth-success-{provider}" if provider else "#oauth-success"
+    base = DASHBOARD_URL.rstrip("/") + "/" if DASHBOARD_URL != "/" else "/"
+    return RedirectResponse(f"{base}{suffix}", status_code=302)
 
 
 def _safe_join_within(base_dir: str, *parts: str) -> str:
@@ -267,7 +300,7 @@ def seed_accounts():
 
 # ── App ──────────────────────────────────────────────────────────────
 
-app = FastAPI(title="Social Media Manager", version="2.1", lifespan=lifespan)
+app = FastAPI(title="Social Media Manager", version="2.2", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -309,7 +342,12 @@ def _client_ip(request: Request) -> str:
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "2.1", "time": datetime.now(ZoneInfo(TIMEZONE)).isoformat()}
+    return {
+        "status": "ok",
+        "version": "2.2",
+        "platforms": ["instagram", "facebook", "youtube", "tiktok", "linkedin", "x"],
+        "time": datetime.now(ZoneInfo(TIMEZONE)).isoformat(),
+    }
 
 
 class LoginRequest(BaseModel):
@@ -359,13 +397,34 @@ def _validate_hhmm_value(value: str) -> str:
     return value
 
 
+AccountType = Literal["instagram_facebook", "youtube", "tiktok", "linkedin", "x"]
+TikTokPrivacy = Literal["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]
+LinkedInVisibility = Literal["PUBLIC", "CONNECTIONS"]
+
+
 class AccountCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
-    type: Literal["instagram_facebook", "youtube"] = "instagram_facebook"
+    type: AccountType = "instagram_facebook"
     fb_access_token: Optional[str] = None
     yt_client_id: Optional[str] = None
     yt_client_secret: Optional[str] = None
     yt_refresh_token: Optional[str] = None
+    tt_client_key: Optional[str] = None
+    tt_client_secret: Optional[str] = None
+    tt_access_token: Optional[str] = None
+    tt_refresh_token: Optional[str] = None
+    tt_privacy_level: Optional[TikTokPrivacy] = "PUBLIC_TO_EVERYONE"
+    li_client_id: Optional[str] = None
+    li_client_secret: Optional[str] = None
+    li_access_token: Optional[str] = None
+    li_refresh_token: Optional[str] = None
+    li_organization_urn: Optional[str] = None
+    li_visibility: Optional[LinkedInVisibility] = "PUBLIC"
+    x_client_id: Optional[str] = None
+    x_client_secret: Optional[str] = None
+    x_access_token: Optional[str] = None
+    x_refresh_token: Optional[str] = None
+    x_long_posts: Optional[bool] = False
 
 
 class AccountUpdate(BaseModel):
@@ -380,6 +439,26 @@ class AccountUpdate(BaseModel):
     yt_client_id: Optional[str] = None
     yt_client_secret: Optional[str] = None
     yt_refresh_token: Optional[str] = None
+    tt_client_key: Optional[str] = None
+    tt_client_secret: Optional[str] = None
+    tt_access_token: Optional[str] = None
+    tt_refresh_token: Optional[str] = None
+    tt_privacy_level: Optional[TikTokPrivacy] = None
+    tt_disable_duet: Optional[bool] = None
+    tt_disable_stitch: Optional[bool] = None
+    tt_disable_comment: Optional[bool] = None
+    li_client_id: Optional[str] = None
+    li_client_secret: Optional[str] = None
+    li_access_token: Optional[str] = None
+    li_refresh_token: Optional[str] = None
+    li_person_urn: Optional[str] = None
+    li_organization_urn: Optional[str] = None
+    li_visibility: Optional[LinkedInVisibility] = None
+    x_client_id: Optional[str] = None
+    x_client_secret: Optional[str] = None
+    x_access_token: Optional[str] = None
+    x_refresh_token: Optional[str] = None
+    x_long_posts: Optional[bool] = None
     active: Optional[bool] = None
 
 
@@ -412,6 +491,7 @@ class VideoUpdate(BaseModel):
     target_fb: Optional[bool] = None
     fb_title: Optional[str] = None
     is_trial: Optional[bool] = None
+    tt_privacy_level: Optional[TikTokPrivacy] = None
     source_film_id: Optional[int] = None
     fb_comment_text: Optional[str] = None
     yt_comment_text: Optional[str] = None
@@ -525,6 +605,30 @@ def create_account(data: AccountCreate):
         if "error" in info:
             logger.warning(f"Partial fetch for YT account '{data.name}': {info['error']}")
 
+    elif data.type == "tiktok" and (data.tt_access_token or (data.tt_client_key and data.tt_client_secret and data.tt_refresh_token)):
+        info = publisher.fetch_tt_account_info(
+            data.tt_access_token, data.tt_client_key, data.tt_client_secret, data.tt_refresh_token
+        )
+        account_data.update({k: v for k, v in info.items() if k != "error"})
+        if "error" in info:
+            logger.warning(f"Partial fetch for TikTok account '{data.name}': {info['error']}")
+
+    elif data.type == "linkedin" and (data.li_access_token or (data.li_client_id and data.li_client_secret and data.li_refresh_token)):
+        info = publisher.fetch_li_account_info(
+            data.li_access_token, data.li_client_id, data.li_client_secret, data.li_refresh_token
+        )
+        account_data.update({k: v for k, v in info.items() if k != "error"})
+        if "error" in info:
+            logger.warning(f"Partial fetch for LinkedIn account '{data.name}': {info['error']}")
+
+    elif data.type == "x" and (data.x_access_token or (data.x_client_id and data.x_refresh_token)):
+        info = publisher.fetch_x_account_info(
+            data.x_access_token, data.x_client_id, data.x_client_secret, data.x_refresh_token
+        )
+        account_data.update({k: v for k, v in info.items() if k != "error"})
+        if "error" in info:
+            logger.warning(f"Partial fetch for X account '{data.name}': {info['error']}")
+
     account = db.create_account(account_data)
 
     acc_dir = os.path.join(UPLOAD_DIR, str(account["id"]))
@@ -584,6 +688,26 @@ async def get_account_tokens(account_id: int):
         tokens["yt_client_id"] = account.get("yt_client_id") or ""
         tokens["yt_client_secret"] = account.get("yt_client_secret") or ""
         tokens["yt_refresh_token"] = account.get("yt_refresh_token") or ""
+    elif account["type"] == "tiktok":
+        tokens["tt_client_key"] = account.get("tt_client_key") or ""
+        tokens["tt_client_secret"] = account.get("tt_client_secret") or ""
+        tokens["tt_access_token"] = account.get("tt_access_token") or ""
+        tokens["tt_refresh_token"] = account.get("tt_refresh_token") or ""
+        tokens["tt_privacy_level"] = account.get("tt_privacy_level") or "PUBLIC_TO_EVERYONE"
+    elif account["type"] == "linkedin":
+        tokens["li_client_id"] = account.get("li_client_id") or ""
+        tokens["li_client_secret"] = account.get("li_client_secret") or ""
+        tokens["li_access_token"] = account.get("li_access_token") or ""
+        tokens["li_refresh_token"] = account.get("li_refresh_token") or ""
+        tokens["li_person_urn"] = account.get("li_person_urn") or ""
+        tokens["li_organization_urn"] = account.get("li_organization_urn") or ""
+        tokens["li_visibility"] = account.get("li_visibility") or "PUBLIC"
+    elif account["type"] == "x":
+        tokens["x_client_id"] = account.get("x_client_id") or ""
+        tokens["x_client_secret"] = account.get("x_client_secret") or ""
+        tokens["x_access_token"] = account.get("x_access_token") or ""
+        tokens["x_refresh_token"] = account.get("x_refresh_token") or ""
+        tokens["x_long_posts"] = bool(account.get("x_long_posts"))
     return tokens
 
 
@@ -602,6 +726,21 @@ def refresh_account_info(account_id: int):
     elif account["type"] == "youtube" and account.get("yt_client_id"):
         info = publisher.fetch_yt_channel_info(
             account["yt_client_id"], account["yt_client_secret"], account["yt_refresh_token"]
+        )
+    elif account["type"] == "tiktok":
+        info = publisher.fetch_tt_account_info(
+            account.get("tt_access_token"), account.get("tt_client_key"),
+            account.get("tt_client_secret"), account.get("tt_refresh_token"),
+        )
+    elif account["type"] == "linkedin":
+        info = publisher.fetch_li_account_info(
+            account.get("li_access_token"), account.get("li_client_id"),
+            account.get("li_client_secret"), account.get("li_refresh_token"),
+        )
+    elif account["type"] == "x":
+        info = publisher.fetch_x_account_info(
+            account.get("x_access_token"), account.get("x_client_id"),
+            account.get("x_client_secret"), account.get("x_refresh_token"),
         )
 
     if "error" in info:
@@ -1041,8 +1180,10 @@ async def copy_video(video_id: int, req: VideoCopyRequest):
     if src_account["type"] != dst_account["type"]:
         if dst_account["type"] == "youtube":
             vtype = "short" if vtype in ("reel", "story") else vtype
-        else:
+        elif dst_account["type"] == "instagram_facebook":
             vtype = "reel" if vtype in ("short", "video") else vtype
+        elif dst_account["type"] in ("tiktok", "linkedin", "x"):
+            vtype = "video"
 
     src_dir = os.path.join(UPLOAD_DIR, str(video["account_id"]), "queue")
     dst_dir = os.path.join(UPLOAD_DIR, str(req.target_account_id), "queue")
@@ -1129,7 +1270,8 @@ YT_OAUTH_SCOPES = [
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
 
-# In-memory state for OAuth CSRF protection (state -> (account_id, created_at))
+# In-memory state for OAuth CSRF + PKCE protection
+# state -> {"account_id": int, "provider": str, "created_at": float, "code_verifier": str | None}
 _oauth_states: dict = {}
 _OAUTH_STATE_TTL = 600  # 10 minutes
 
@@ -1137,9 +1279,28 @@ _OAUTH_STATE_TTL = 600  # 10 minutes
 def _cleanup_oauth_states():
     """Remove expired OAuth states."""
     now = time.time()
-    expired = [k for k, v in _oauth_states.items() if now - v[1] > _OAUTH_STATE_TTL]
+    expired = [
+        k for k, v in _oauth_states.items()
+        if now - (v["created_at"] if isinstance(v, dict) else v[1]) > _OAUTH_STATE_TTL
+    ]
     for k in expired:
         del _oauth_states[k]
+
+
+def _pop_oauth_state(state: str, provider: str) -> dict | None:
+    _cleanup_oauth_states()
+    entry = _oauth_states.get(state)
+    if not entry:
+        return None
+    if isinstance(entry, dict):
+        if entry.get("provider") != provider:
+            return None
+        return _oauth_states.pop(state)
+    # Legacy tuple compatibility
+    if provider != "youtube":
+        return None
+    acc_id, created = _oauth_states.pop(state)
+    return {"account_id": acc_id, "provider": "youtube", "created_at": created, "code_verifier": None}
 
 
 @app.get("/api/youtube/oauth/start", dependencies=[Depends(verify_token)])
@@ -1153,7 +1314,9 @@ async def youtube_oauth_start(account_id: int):
 
     _cleanup_oauth_states()
     state = secrets.token_urlsafe(32)
-    _oauth_states[state] = (account_id, time.time())
+    _oauth_states[state] = {
+        "account_id": account_id, "provider": "youtube", "created_at": time.time(), "code_verifier": None,
+    }
 
     params = urlencode({
         "client_id": account["yt_client_id"],
@@ -1172,11 +1335,11 @@ async def youtube_oauth_callback(code: str = "", state: str = "", error: str = "
     """Receive OAuth callback from Google, exchange code for tokens."""
     if error:
         return JSONResponse({"error": error}, status_code=400)
-    _cleanup_oauth_states()
-    if state not in _oauth_states:
+    entry = _pop_oauth_state(state, "youtube")
+    if not entry:
         return JSONResponse({"error": "Invalid or expired state parameter. Please start OAuth again."}, status_code=400)
 
-    account_id, _ = _oauth_states.pop(state)
+    account_id = entry["account_id"]
     account = db.get_account(account_id)
     if not account:
         return JSONResponse({"error": "Account not found"}, status_code=404)
@@ -1216,12 +1379,268 @@ async def youtube_oauth_callback(code: str = "", state: str = "", error: str = "
 
         sched.reload()
         logger.info(f"YouTube OAuth completed for account {account_id}")
-
-        redirect_target = DASHBOARD_URL.rstrip("/") + "/#oauth-success" if DASHBOARD_URL != "/" else "/#oauth-success"
-        return RedirectResponse(redirect_target, status_code=302)
+        return _oauth_success_redirect("youtube")
 
     except Exception as e:
         logger.error(f"YouTube OAuth error: {e}")
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+# ── TikTok OAuth 2.0 PKCE Flow ──────────────────────────────────────
+
+TT_OAUTH_SCOPES = [
+    "user.info.basic",
+    "user.info.profile",
+    "user.info.stats",
+    "video.list",
+    "video.publish",
+    "video.upload",
+]
+
+
+@app.get("/api/tiktok/oauth/start", dependencies=[Depends(verify_token)])
+async def tiktok_oauth_start(account_id: int):
+    """Generate TikTok OAuth 2.0 PKCE authorization URL."""
+    account = db.get_account(account_id)
+    if not account or account["type"] != "tiktok":
+        raise HTTPException(400, "Not a TikTok account")
+    if not account.get("tt_client_key") or not account.get("tt_client_secret"):
+        raise HTTPException(400, "Set Client Key and Client Secret first in account settings")
+
+    _cleanup_oauth_states()
+    state = secrets.token_urlsafe(32)
+    verifier, challenge = _generate_pkce()
+    _oauth_states[state] = {
+        "account_id": account_id, "provider": "tiktok", "created_at": time.time(), "code_verifier": verifier,
+    }
+    params = urlencode({
+        "client_key": account["tt_client_key"],
+        "response_type": "code",
+        "scope": ",".join(TT_OAUTH_SCOPES),
+        "redirect_uri": TT_REDIRECT_URI,
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+    return {"url": f"https://www.tiktok.com/v2/auth/authorize/?{params}"}
+
+
+@app.get("/api/tiktok/oauth/callback")
+async def tiktok_oauth_callback(code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    """Receive OAuth callback from TikTok and exchange authorization code for tokens."""
+    if error:
+        return JSONResponse({"error": error_description or error}, status_code=400)
+    entry = _pop_oauth_state(state, "tiktok")
+    if not entry:
+        return JSONResponse({"error": "Invalid or expired state parameter. Please start OAuth again."}, status_code=400)
+
+    account_id = entry["account_id"]
+    account = db.get_account(account_id)
+    if not account:
+        return JSONResponse({"error": "Account not found"}, status_code=404)
+
+    try:
+        form_data = {
+            "client_key": account["tt_client_key"],
+            "client_secret": account["tt_client_secret"],
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": TT_REDIRECT_URI,
+        }
+        if entry.get("code_verifier"):
+            form_data["code_verifier"] = entry["code_verifier"]
+
+        async with httpx.AsyncClient(timeout=30) as client:
+            token_resp = await client.post(
+                f"{publisher.TIKTOK_API_BASE}/oauth/token/",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data=form_data,
+            )
+        token_data = _safe_json_resp(token_resp)
+        access_token = token_data.get("access_token")
+        if not access_token:
+            detail = token_data.get("error_description") or token_data.get("error") or json.dumps(token_data)
+            return JSONResponse({"error": f"TikTok token exchange failed: {detail}"}, status_code=400)
+
+        updates = {"tt_access_token": access_token}
+        if token_data.get("refresh_token"):
+            updates["tt_refresh_token"] = token_data["refresh_token"]
+        if token_data.get("open_id"):
+            updates["tt_open_id"] = token_data["open_id"]
+        db.update_account(account_id, updates)
+
+        info = publisher.fetch_tt_account_info(access_token)
+        profile_updates = {k: v for k, v in info.items() if k != "error"}
+        if profile_updates:
+            db.update_account(account_id, profile_updates)
+
+        sched.reload()
+        logger.info(f"TikTok OAuth completed for account {account_id}")
+        return _oauth_success_redirect("tiktok")
+    except Exception as e:
+        logger.error(f"TikTok OAuth error: {e}")
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+# ── LinkedIn OAuth 2.0 Flow ─────────────────────────────────────────
+
+LI_OAUTH_SCOPES_PERSONAL = ["openid", "profile", "w_member_social"]
+LI_OAUTH_SCOPES_ORG = ["openid", "profile", "w_member_social", "r_organization_social", "w_organization_social"]
+
+
+@app.get("/api/linkedin/oauth/start", dependencies=[Depends(verify_token)])
+async def linkedin_oauth_start(account_id: int, include_org: bool = False):
+    """Generate LinkedIn OAuth 2.0 authorization URL."""
+    account = db.get_account(account_id)
+    if not account or account["type"] != "linkedin":
+        raise HTTPException(400, "Not a LinkedIn account")
+    if not account.get("li_client_id") or not account.get("li_client_secret"):
+        raise HTTPException(400, "Set Client ID and Client Secret first in account settings")
+
+    _cleanup_oauth_states()
+    state = secrets.token_urlsafe(32)
+    _oauth_states[state] = {
+        "account_id": account_id, "provider": "linkedin", "created_at": time.time(), "code_verifier": None,
+    }
+    scopes = LI_OAUTH_SCOPES_ORG if (include_org or account.get("li_organization_urn")) else LI_OAUTH_SCOPES_PERSONAL
+    params = urlencode({
+        "response_type": "code",
+        "client_id": account["li_client_id"],
+        "redirect_uri": LI_REDIRECT_URI,
+        "state": state,
+        "scope": " ".join(scopes),
+    })
+    return {"url": f"https://www.linkedin.com/oauth/v2/authorization?{params}"}
+
+
+@app.get("/api/linkedin/oauth/callback")
+async def linkedin_oauth_callback(code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    """Receive OAuth callback from LinkedIn and exchange code for tokens."""
+    if error:
+        return JSONResponse({"error": error_description or error}, status_code=400)
+    entry = _pop_oauth_state(state, "linkedin")
+    if not entry:
+        return JSONResponse({"error": "Invalid or expired state parameter. Please start OAuth again."}, status_code=400)
+
+    account_id = entry["account_id"]
+    account = db.get_account(account_id)
+    if not account:
+        return JSONResponse({"error": "Account not found"}, status_code=404)
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            token_resp = await client.post("https://www.linkedin.com/oauth/v2/accessToken", data={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": LI_REDIRECT_URI,
+                "client_id": account["li_client_id"],
+                "client_secret": account["li_client_secret"],
+            })
+        token_data = _safe_json_resp(token_resp)
+        access_token = token_data.get("access_token")
+        if not access_token:
+            detail = token_data.get("error_description") or token_data.get("error") or json.dumps(token_data)
+            return JSONResponse({"error": f"LinkedIn token exchange failed: {detail}"}, status_code=400)
+
+        updates = {"li_access_token": access_token}
+        if token_data.get("refresh_token"):
+            updates["li_refresh_token"] = token_data["refresh_token"]
+        db.update_account(account_id, updates)
+
+        info = publisher.fetch_li_account_info(access_token)
+        profile_updates = {k: v for k, v in info.items() if k != "error"}
+        if profile_updates:
+            db.update_account(account_id, profile_updates)
+
+        sched.reload()
+        logger.info(f"LinkedIn OAuth completed for account {account_id}")
+        return _oauth_success_redirect("linkedin")
+    except Exception as e:
+        logger.error(f"LinkedIn OAuth error: {e}")
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+# ── X (Twitter) OAuth 2.0 PKCE Flow ─────────────────────────────────
+
+X_OAUTH_SCOPES = ["tweet.read", "tweet.write", "users.read", "media.write", "offline.access"]
+
+
+@app.get("/api/x/oauth/start", dependencies=[Depends(verify_token)])
+async def x_oauth_start(account_id: int):
+    """Generate X OAuth 2.0 PKCE authorization URL."""
+    account = db.get_account(account_id)
+    if not account or account["type"] != "x":
+        raise HTTPException(400, "Not an X account")
+    if not account.get("x_client_id"):
+        raise HTTPException(400, "Set Client ID first in account settings")
+
+    _cleanup_oauth_states()
+    state = secrets.token_urlsafe(32)
+    verifier, challenge = _generate_pkce()
+    _oauth_states[state] = {
+        "account_id": account_id, "provider": "x", "created_at": time.time(), "code_verifier": verifier,
+    }
+    params = urlencode({
+        "response_type": "code",
+        "client_id": account["x_client_id"],
+        "redirect_uri": X_REDIRECT_URI,
+        "scope": " ".join(X_OAUTH_SCOPES),
+        "state": state,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+    return {"url": f"https://x.com/i/oauth2/authorize?{params}"}
+
+
+@app.get("/api/x/oauth/callback")
+async def x_oauth_callback(code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    """Receive OAuth callback from X and exchange PKCE code for tokens."""
+    if error:
+        return JSONResponse({"error": error_description or error}, status_code=400)
+    entry = _pop_oauth_state(state, "x")
+    if not entry:
+        return JSONResponse({"error": "Invalid or expired state parameter. Please start OAuth again."}, status_code=400)
+
+    account_id = entry["account_id"]
+    account = db.get_account(account_id)
+    if not account:
+        return JSONResponse({"error": "Account not found"}, status_code=404)
+
+    try:
+        auth = (account["x_client_id"], account["x_client_secret"]) if account.get("x_client_secret") else None
+        async with httpx.AsyncClient(timeout=30) as client:
+            token_resp = await client.post(
+                f"{publisher.X_API_BASE}/oauth2/token",
+                auth=auth,
+                data={
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "client_id": account["x_client_id"],
+                    "redirect_uri": X_REDIRECT_URI,
+                    "code_verifier": entry.get("code_verifier") or "",
+                },
+            )
+        token_data = _safe_json_resp(token_resp)
+        access_token = token_data.get("access_token")
+        if not access_token:
+            detail = token_data.get("error_description") or token_data.get("error") or json.dumps(token_data)
+            return JSONResponse({"error": f"X token exchange failed: {detail}"}, status_code=400)
+
+        updates = {"x_access_token": access_token}
+        if token_data.get("refresh_token"):
+            updates["x_refresh_token"] = token_data["refresh_token"]
+        db.update_account(account_id, updates)
+
+        info = publisher.fetch_x_account_info(access_token)
+        profile_updates = {k: v for k, v in info.items() if k != "error"}
+        if profile_updates:
+            db.update_account(account_id, profile_updates)
+
+        sched.reload()
+        logger.info(f"X OAuth completed for account {account_id}")
+        return _oauth_success_redirect("x")
+    except Exception as e:
+        logger.error(f"X OAuth error: {e}")
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
@@ -1238,7 +1657,204 @@ async def sync_published_videos(account_id: int):
         return await _sync_youtube_published(account)
     if account["type"] == "instagram_facebook":
         return await _sync_ig_published(account)
+    if account["type"] == "tiktok":
+        return await _sync_tiktok_published(account)
+    if account["type"] == "linkedin":
+        return await _sync_linkedin_published(account)
+    if account["type"] == "x":
+        return await _sync_x_published(account)
     raise HTTPException(400, "Unsupported account type")
+
+
+async def _sync_tiktok_published(account: dict) -> dict:
+    """Fetch published videos from TikTok Display API v2."""
+    token, new_acc, new_ref = publisher._resolve_tt_token(
+        account.get("tt_access_token"), account.get("tt_client_key"),
+        account.get("tt_client_secret"), account.get("tt_refresh_token"),
+    )
+    if not token:
+        raise HTTPException(400, "TikTok access token unavailable. Re-authorize via OAuth.")
+    if new_acc or new_ref:
+        db.update_account(account["id"], {
+            **({"tt_access_token": new_acc} if new_acc else {}),
+            **({"tt_refresh_token": new_ref} if new_ref else {}),
+        })
+
+    synced = 0
+    all_videos = []
+    errors = []
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            cursor = None
+            for _ in range(5):
+                payload = {"max_count": 20}
+                if cursor is not None:
+                    payload["cursor"] = cursor
+                resp = await client.post(
+                    f"{publisher.TIKTOK_API_BASE}/video/list/",
+                    params={"fields": "id,title,video_description,create_time,share_url,duration"},
+                    headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                data = _safe_json_resp(resp)
+                err = data.get("error") or {}
+                if isinstance(err, dict) and err.get("code") not in (None, "", "ok"):
+                    errors.append(f"TikTok: {err.get('message') or json.dumps(err)}")
+                    break
+                body = data.get("data") or {}
+                all_videos.extend(body.get("videos", []))
+                if not body.get("has_more"):
+                    break
+                cursor = body.get("cursor")
+
+        existing = db.get_videos(account["id"])
+        existing_tt_ids = {v.get("tt_video_id") for v in existing if v.get("tt_video_id")}
+        for vid in all_videos:
+            vid_id = str(vid.get("id") or "")
+            if not vid_id or vid_id in existing_tt_ids:
+                continue
+            caption = vid.get("video_description") or vid.get("title") or ""
+            created_ts = vid.get("create_time")
+            pub_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(created_ts))) if created_ts else ""
+            db.add_video({
+                "account_id": account["id"],
+                "filename": f"tt_{vid_id}.mp4",
+                "original_filename": (vid.get("title") or caption)[:60] or vid_id,
+                "title": (vid.get("title") or caption)[:100],
+                "caption": caption,
+                "video_type": "video",
+                "duration": vid.get("duration"),
+                "status": "published",
+                "tt_video_id": vid_id,
+                "tt_url": vid.get("share_url") or "",
+                "published_at": pub_at,
+            })
+            synced += 1
+    except Exception as e:
+        logger.error(f"TikTok sync error: {e}")
+        errors.append(str(e))
+    return {"synced": synced, "total_on_platform": len(all_videos), "errors": errors}
+
+
+async def _sync_linkedin_published(account: dict) -> dict:
+    """Fetch published posts from LinkedIn REST Posts API."""
+    token, new_acc, new_ref = publisher._resolve_li_token(
+        account.get("li_access_token"), account.get("li_client_id"),
+        account.get("li_client_secret"), account.get("li_refresh_token"),
+    )
+    author_urn = account.get("li_organization_urn") or account.get("li_person_urn")
+    if not token or not author_urn:
+        raise HTTPException(400, "LinkedIn access token or author URN missing. Re-authorize via OAuth.")
+    if new_acc or new_ref:
+        db.update_account(account["id"], {
+            **({"li_access_token": new_acc} if new_acc else {}),
+            **({"li_refresh_token": new_ref} if new_ref else {}),
+        })
+
+    synced = 0
+    elements = []
+    errors = []
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(
+                f"{publisher.LINKEDIN_API_BASE}/rest/posts",
+                params={"author": author_urn, "q": "author", "count": 50},
+                headers=publisher._li_headers(token),
+            )
+            data = _safe_json_resp(resp)
+            if resp.status_code >= 400:
+                errors.append(f"LinkedIn: {data.get('message') or json.dumps(data)}")
+            else:
+                elements = data.get("elements", [])
+
+        existing = db.get_videos(account["id"])
+        existing_urns = {v.get("li_post_urn") for v in existing if v.get("li_post_urn")}
+        for post in elements:
+            post_urn = post.get("id") or ""
+            if not post_urn or post_urn in existing_urns:
+                continue
+            commentary = post.get("commentary") or ""
+            media_id = ((post.get("content") or {}).get("media") or {}).get("id") or ""
+            created_ms = post.get("publishedAt") or post.get("createdAt")
+            pub_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(created_ms) / 1000)) if created_ms else ""
+            safe_id = quote(post_urn, safe="")
+            db.add_video({
+                "account_id": account["id"],
+                "filename": f"li_{safe_id[:40]}.mp4",
+                "original_filename": commentary[:60] or post_urn,
+                "title": commentary[:100] or post_urn,
+                "caption": commentary,
+                "video_type": "video",
+                "status": "published",
+                "li_video_urn": media_id or None,
+                "li_post_urn": post_urn,
+                "li_url": f"https://www.linkedin.com/feed/update/{post_urn}/",
+                "published_at": pub_at,
+            })
+            synced += 1
+    except Exception as e:
+        logger.error(f"LinkedIn sync error: {e}")
+        errors.append(str(e))
+    return {"synced": synced, "total_on_platform": len(elements), "errors": errors}
+
+
+async def _sync_x_published(account: dict) -> dict:
+    """Fetch published posts from X API v2."""
+    token, new_acc, new_ref = publisher._resolve_x_token(
+        account.get("x_access_token"), account.get("x_client_id"),
+        account.get("x_client_secret"), account.get("x_refresh_token"),
+    )
+    x_user_id = account.get("x_user_id")
+    if not token or not x_user_id:
+        raise HTTPException(400, "X access token or User ID missing. Re-authorize via OAuth.")
+    if new_acc or new_ref:
+        db.update_account(account["id"], {
+            **({"x_access_token": new_acc} if new_acc else {}),
+            **({"x_refresh_token": new_ref} if new_ref else {}),
+        })
+
+    synced = 0
+    tweets = []
+    errors = []
+    username = account.get("x_username") or ""
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(
+                f"{publisher.X_API_BASE}/users/{x_user_id}/tweets",
+                params={"max_results": 50, "tweet.fields": "created_at,attachments"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            data = _safe_json_resp(resp)
+            if resp.status_code >= 400:
+                errors.append(f"X: {data.get('detail') or json.dumps(data)}")
+            else:
+                tweets = data.get("data", [])
+
+        existing = db.get_videos(account["id"])
+        existing_ids = {v.get("x_tweet_id") for v in existing if v.get("x_tweet_id")}
+        for tw in tweets:
+            tw_id = str(tw.get("id") or "")
+            if not tw_id or tw_id in existing_ids:
+                continue
+            text = tw.get("text") or ""
+            url = f"https://x.com/{username}/status/{tw_id}" if username else f"https://x.com/i/web/status/{tw_id}"
+            db.add_video({
+                "account_id": account["id"],
+                "filename": f"x_{tw_id}.mp4",
+                "original_filename": text[:60] or tw_id,
+                "title": text[:100] or tw_id,
+                "caption": text,
+                "video_type": "video",
+                "status": "published",
+                "x_tweet_id": tw_id,
+                "x_url": url,
+                "published_at": tw.get("created_at") or "",
+            })
+            synced += 1
+    except Exception as e:
+        logger.error(f"X sync error: {e}")
+        errors.append(str(e))
+    return {"synced": synced, "total_on_platform": len(tweets), "errors": errors}
 
 
 async def _sync_youtube_published(account: dict) -> dict:
@@ -1996,6 +2612,46 @@ async def fetch_comments(account_id: int):
                         background_jobs[job_id]["progress"] = "Pobieranie komentarzy z Facebook..."
                     comments.extend(publisher.fetch_fb_comments(
                         account["fb_access_token"], account["fb_page_id"]))
+            elif account["type"] == "linkedin":
+                author_urn = account.get("li_organization_urn") or account.get("li_person_urn")
+                if not author_urn or not (account.get("li_access_token") or account.get("li_refresh_token")):
+                    with _jobs_lock:
+                        background_jobs[job_id] = {
+                            "type": "fetch", "status": "failed",
+                            "progress": "LinkedIn not configured", "result": None,
+                        }
+                    return
+                with _jobs_lock:
+                    background_jobs[job_id]["progress"] = "Pobieranie komentarzy z LinkedIn..."
+                comments = publisher.fetch_li_comments(
+                    account.get("li_access_token"), author_urn,
+                    account.get("li_client_id"), account.get("li_client_secret"),
+                    account.get("li_refresh_token"),
+                )
+            elif account["type"] == "x":
+                if not account.get("x_user_id") or not (account.get("x_access_token") or account.get("x_refresh_token")):
+                    with _jobs_lock:
+                        background_jobs[job_id] = {
+                            "type": "fetch", "status": "failed",
+                            "progress": "X not configured", "result": None,
+                        }
+                    return
+                with _jobs_lock:
+                    background_jobs[job_id]["progress"] = "Pobieranie wzmianek/odpowiedzi z X..."
+                comments = publisher.fetch_x_comments(
+                    account.get("x_access_token"), account["x_user_id"],
+                    username=account.get("x_username") or "",
+                    client_id=account.get("x_client_id"), client_secret=account.get("x_client_secret"),
+                    refresh_token=account.get("x_refresh_token"),
+                )
+            elif account["type"] == "tiktok":
+                with _jobs_lock:
+                    background_jobs[job_id] = {
+                        "type": "fetch", "status": "done",
+                        "progress": "TikTok API nie udostępnia komentarzy dla standardowych aplikacji",
+                        "result": {"total": 0, "new": 0},
+                    }
+                return
 
             new_count = 0
             for c in comments:
@@ -2049,7 +2705,22 @@ def _dispatch_comment_reply(account: dict, c: dict) -> dict:
             account["fb_access_token"], account["fb_page_id"],
             c["platform_comment_id"], c["reply_text"]
         )
-    return {"success": False, "error": "Unknown platform"}
+    if c["platform"] == "linkedin":
+        author_urn = account.get("li_organization_urn") or account.get("li_person_urn") or ""
+        return publisher.send_li_reply(
+            account.get("li_access_token"), author_urn,
+            c["platform_video_id"] or c["platform_parent_id"] or "",
+            c["reply_text"],
+            account.get("li_client_id"), account.get("li_client_secret"),
+            account.get("li_refresh_token"),
+        )
+    if c["platform"] == "x":
+        return publisher.send_x_reply(
+            account.get("x_access_token"), c["platform_comment_id"], c["reply_text"],
+            account.get("x_client_id"), account.get("x_client_secret"),
+            account.get("x_refresh_token"),
+        )
+    return {"success": False, "error": f"Unsupported comment platform: {c['platform']}"}
 
 
 @app.post("/api/comments/{comment_id}/send", dependencies=[Depends(verify_token)])

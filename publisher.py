@@ -10,18 +10,26 @@ import subprocess
 import tempfile
 import time
 import uuid
+from urllib.parse import quote
 
 import httpx
 
 logger = logging.getLogger("publisher")
 
 GRAPH_API_BASE = "https://graph.facebook.com/v21.0"
+TIKTOK_API_BASE = "https://open.tiktokapis.com/v2"
+LINKEDIN_API_BASE = "https://api.linkedin.com"
+LINKEDIN_API_VERSION = os.environ.get("SMM_LINKEDIN_API_VERSION", "202611")
+X_API_BASE = "https://api.x.com/2"
 UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
 TMPFILES_UPLOAD_URL = "https://tmpfiles.org/api/v1/upload"
 
 # Use resumable for any video >= 40 MB to be safe (FB rejects ~100MB+ via simple POST)
 RESUMABLE_THRESHOLD = 40 * 1024 * 1024
 STREAM_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB chunks for streaming uploads
+TIKTOK_SINGLE_CHUNK_MAX = 64 * 1024 * 1024  # 64 MB
+TIKTOK_CHUNK_SIZE = 10 * 1024 * 1024  # 10 MB chunks for large TikTok uploads
+X_CHUNK_SIZE = 4 * 1024 * 1024  # < 5 MB required by X media upload v2
 
 
 def _safe_json(resp: httpx.Response) -> dict:
@@ -853,6 +861,641 @@ def publish_film_to_youtube(client_id: str, client_secret: str, refresh_token: s
     return result
 
 
+# ── TikTok Publishing (Content Posting API v2) ──────────────────────
+
+def _refresh_tt_access_token(client_key: str, client_secret: str, refresh_token: str) -> tuple[str | None, str | None]:
+    """Refresh TikTok OAuth2 access token. Returns (access_token, rotated_refresh_token)."""
+    if not (client_key and client_secret and refresh_token):
+        return None, None
+    try:
+        with httpx.Client(timeout=30) as client:
+            resp = client.post(
+                f"{TIKTOK_API_BASE}/oauth/token/",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data={
+                    "client_key": client_key,
+                    "client_secret": client_secret,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            )
+        data = _safe_json(resp)
+        access_token = data.get("access_token")
+        if not access_token:
+            logger.error(f"TikTok token refresh failed: {json.dumps(data)}")
+            return None, None
+        return access_token, data.get("refresh_token") or refresh_token
+    except Exception as e:
+        logger.error(f"TikTok token refresh error: {e}")
+        return None, None
+
+
+def _resolve_tt_token(access_token: str | None, client_key: str | None = None,
+                      client_secret: str | None = None,
+                      refresh_token: str | None = None) -> tuple[str | None, str | None, str | None]:
+    """Return (active_access_token, new_access_token_if_rotated, new_refresh_token_if_rotated)."""
+    if client_key and client_secret and refresh_token:
+        new_acc, new_ref = _refresh_tt_access_token(client_key, client_secret, refresh_token)
+        if new_acc:
+            return new_acc, new_acc, new_ref
+    return access_token, None, None
+
+
+def fetch_tt_account_info(access_token: str | None, client_key: str | None = None,
+                          client_secret: str | None = None, refresh_token: str | None = None) -> dict:
+    """Fetch TikTok creator profile & stats via Display API v2."""
+    token, new_acc, new_ref = _resolve_tt_token(access_token, client_key, client_secret, refresh_token)
+    if not token:
+        return {"error": "TikTok access token unavailable. Re-authorize via OAuth."}
+    try:
+        with httpx.Client(timeout=30) as client:
+            resp = client.get(
+                f"{TIKTOK_API_BASE}/user/info/",
+                params={"fields": "open_id,union_id,avatar_url,display_name,username,follower_count,video_count"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        data = _safe_json(resp)
+        err = data.get("error") or {}
+        if isinstance(err, dict) and err.get("code") not in (None, "", "ok"):
+            return {"error": err.get("message") or json.dumps(err)}
+        user = (data.get("data") or {}).get("user") or {}
+        if not user:
+            return {"error": f"TikTok user info missing: {json.dumps(data)}"}
+        result = {
+            "tt_open_id": user.get("open_id", ""),
+            "tt_username": user.get("username", ""),
+            "tt_display_name": user.get("display_name", ""),
+            "tt_avatar_url": user.get("avatar_url", ""),
+            "tt_followers": int(user.get("follower_count", 0) or 0),
+            "tt_video_count": int(user.get("video_count", 0) or 0),
+        }
+        if new_acc:
+            result["tt_access_token"] = new_acc
+        if new_ref:
+            result["tt_refresh_token"] = new_ref
+        return result
+    except Exception as e:
+        logger.error(f"Error fetching TikTok account info: {e}")
+        return {"error": str(e)}
+
+
+def _compute_tiktok_chunks(file_size: int) -> tuple[int, int]:
+    """Compute (chunk_size, total_chunk_count) obeying TikTok Content Posting API v2 rules."""
+    if file_size <= TIKTOK_SINGLE_CHUNK_MAX:
+        return file_size, 1
+    chunk_size = TIKTOK_CHUNK_SIZE
+    total_chunks = max(1, file_size // chunk_size)
+    return chunk_size, total_chunks
+
+
+def publish_to_tiktok(access_token: str | None, video_path: str, title: str,
+                      privacy_level: str = "PUBLIC_TO_EVERYONE",
+                      disable_duet: bool = False, disable_stitch: bool = False,
+                      disable_comment: bool = False,
+                      client_key: str | None = None, client_secret: str | None = None,
+                      refresh_token: str | None = None, username: str = "") -> dict:
+    """Publish a video directly to TikTok via Content Posting API v2 (FILE_UPLOAD)."""
+    token, new_acc, new_ref = _resolve_tt_token(access_token, client_key, client_secret, refresh_token)
+    if not token:
+        return {"success": False, "error": "TikTok access token unavailable. Re-authorize via OAuth."}
+
+    caption = (title or "").strip()
+    if len(caption) > 2200:
+        caption = caption[:2197] + "..."
+
+    file_size = os.path.getsize(video_path)
+    chunk_size, total_chunks = _compute_tiktok_chunks(file_size)
+
+    try:
+        with httpx.Client(timeout=600) as client:
+            auth_headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            }
+
+            # Step 1: Query creator_info (best-effort) to ensure privacy_level is permitted
+            effective_privacy = privacy_level or "PUBLIC_TO_EVERYONE"
+            try:
+                ci_resp = client.post(
+                    f"{TIKTOK_API_BASE}/post/publish/creator_info/query/",
+                    headers=auth_headers,
+                )
+                ci_data = _safe_json(ci_resp)
+                options = ((ci_data.get("data") or {}).get("privacy_level_options") or [])
+                if options and effective_privacy not in options:
+                    logger.info(f"TikTok privacy '{effective_privacy}' not in {options}; falling back to '{options[0]}'")
+                    effective_privacy = options[0]
+            except Exception as exc:
+                logger.debug(f"TikTok creator_info check skipped: {exc}")
+
+            # Step 2: Initialize direct post FILE_UPLOAD
+            init_payload = {
+                "post_info": {
+                    "title": caption,
+                    "privacy_level": effective_privacy,
+                    "disable_duet": bool(disable_duet),
+                    "disable_comment": bool(disable_comment),
+                    "disable_stitch": bool(disable_stitch),
+                },
+                "source_info": {
+                    "source": "FILE_UPLOAD",
+                    "video_size": file_size,
+                    "chunk_size": chunk_size,
+                    "total_chunk_count": total_chunks,
+                },
+            }
+            init_resp = client.post(
+                f"{TIKTOK_API_BASE}/post/publish/video/init/",
+                headers=auth_headers,
+                json=init_payload,
+            )
+            init_data = _safe_json(init_resp)
+            err = init_data.get("error") or {}
+            if isinstance(err, dict) and err.get("code") not in (None, "", "ok"):
+                return {"success": False, "error": f"TikTok init failed: {err.get('message') or json.dumps(err)}"}
+
+            init_body = init_data.get("data") or {}
+            publish_id = init_body.get("publish_id")
+            upload_url = init_body.get("upload_url")
+            if not publish_id or not upload_url:
+                return {"success": False, "error": f"TikTok init missing upload_url/publish_id: {json.dumps(init_data)}"}
+
+            # Step 3: Stream video chunks to upload_url
+            with open(video_path, "rb") as vf:
+                for idx in range(total_chunks):
+                    start = idx * chunk_size
+                    # Final chunk absorbs trailing remainder bytes per TikTok spec
+                    read_len = (file_size - start) if idx == total_chunks - 1 else chunk_size
+                    vf.seek(start)
+                    chunk = vf.read(read_len)
+                    end = start + len(chunk) - 1
+                    put_resp = client.put(
+                        upload_url,
+                        content=chunk,
+                        headers={
+                            "Content-Type": "video/mp4",
+                            "Content-Length": str(len(chunk)),
+                            "Content-Range": f"bytes {start}-{end}/{file_size}",
+                        },
+                    )
+                    if put_resp.status_code not in (200, 201, 204, 206):
+                        return {
+                            "success": False,
+                            "error": f"TikTok chunk {idx + 1}/{total_chunks} failed: HTTP {put_resp.status_code} {put_resp.text[:200]}",
+                        }
+
+            # Step 4: Poll publish status
+            video_id = ""
+            for _attempt in range(60):
+                st_resp = client.post(
+                    f"{TIKTOK_API_BASE}/post/publish/status/fetch/",
+                    headers=auth_headers,
+                    json={"publish_id": publish_id},
+                )
+                st_data = _safe_json(st_resp)
+                st_body = st_data.get("data") or {}
+                status = st_body.get("status", "")
+                if status in ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"):
+                    post_ids = st_body.get("publicaly_available_post_id") or []
+                    if isinstance(post_ids, list) and post_ids:
+                        video_id = str(post_ids[0])
+                    elif isinstance(post_ids, (str, int)):
+                        video_id = str(post_ids)
+                    break
+                if status == "FAILED":
+                    reason = st_body.get("fail_reason") or json.dumps(st_body)
+                    return {"success": False, "error": f"TikTok publish failed: {reason}"}
+                time.sleep(5)
+            else:
+                return {"success": False, "error": "TikTok processing timeout"}
+
+            if video_id and username:
+                url = f"https://www.tiktok.com/@{username}/video/{video_id}"
+            elif username:
+                url = f"https://www.tiktok.com/@{username}"
+            else:
+                url = ""
+
+            res = {
+                "success": True,
+                "publish_id": publish_id,
+                "video_id": video_id or publish_id,
+                "url": url,
+            }
+            if new_acc:
+                res["new_access_token"] = new_acc
+            if new_ref:
+                res["new_refresh_token"] = new_ref
+            return res
+    except Exception as e:
+        logger.error(f"TikTok publish error: {e}")
+        return {"success": False, "error": str(e)}
+
+
+# ── LinkedIn Publishing (REST Videos API + Posts API) ───────────────
+
+def _li_headers(access_token: str) -> dict:
+    return {
+        "Authorization": f"Bearer {access_token}",
+        "LinkedIn-Version": LINKEDIN_API_VERSION,
+        "X-Restli-Protocol-Version": "2.0.0",
+        "Content-Type": "application/json",
+    }
+
+
+def _refresh_li_access_token(client_id: str, client_secret: str, refresh_token: str) -> tuple[str | None, str | None]:
+    """Refresh LinkedIn OAuth2 access token if a refresh token is available."""
+    if not (client_id and client_secret and refresh_token):
+        return None, None
+    try:
+        with httpx.Client(timeout=30) as client:
+            resp = client.post(
+                "https://www.linkedin.com/oauth/v2/accessToken",
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
+            )
+        data = _safe_json(resp)
+        access_token = data.get("access_token")
+        if not access_token:
+            logger.warning(f"LinkedIn token refresh failed: {json.dumps(data)}")
+            return None, None
+        return access_token, data.get("refresh_token") or refresh_token
+    except Exception as e:
+        logger.warning(f"LinkedIn token refresh error: {e}")
+        return None, None
+
+
+def _resolve_li_token(access_token: str | None, client_id: str | None = None,
+                      client_secret: str | None = None,
+                      refresh_token: str | None = None) -> tuple[str | None, str | None, str | None]:
+    if client_id and client_secret and refresh_token:
+        new_acc, new_ref = _refresh_li_access_token(client_id, client_secret, refresh_token)
+        if new_acc:
+            return new_acc, new_acc, new_ref
+    return access_token, None, None
+
+
+def fetch_li_account_info(access_token: str | None, client_id: str | None = None,
+                          client_secret: str | None = None, refresh_token: str | None = None) -> dict:
+    """Fetch LinkedIn member profile via OIDC /v2/userinfo."""
+    token, new_acc, new_ref = _resolve_li_token(access_token, client_id, client_secret, refresh_token)
+    if not token:
+        return {"error": "LinkedIn access token unavailable. Re-authorize via OAuth."}
+    try:
+        with httpx.Client(timeout=30) as client:
+            resp = client.get(
+                f"{LINKEDIN_API_BASE}/v2/userinfo",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        data = _safe_json(resp)
+        if resp.status_code >= 400 or "sub" not in data:
+            return {"error": f"LinkedIn profile fetch failed: {json.dumps(data)}"}
+        sub = data["sub"]
+        person_urn = sub if sub.startswith("urn:li:") else f"urn:li:person:{sub}"
+        result = {
+            "li_person_urn": person_urn,
+            "li_display_name": data.get("name") or f"{data.get('given_name', '')} {data.get('family_name', '')}".strip(),
+            "li_profile_pic": data.get("picture", ""),
+        }
+        if new_acc:
+            result["li_access_token"] = new_acc
+        if new_ref:
+            result["li_refresh_token"] = new_ref
+        return result
+    except Exception as e:
+        logger.error(f"Error fetching LinkedIn account info: {e}")
+        return {"error": str(e)}
+
+
+def publish_to_linkedin(access_token: str | None, author_urn: str, video_path: str,
+                        commentary: str, title: str = "", visibility: str = "PUBLIC",
+                        client_id: str | None = None, client_secret: str | None = None,
+                        refresh_token: str | None = None) -> dict:
+    """Publish a native video post to LinkedIn via REST Videos API + Posts API."""
+    token, new_acc, new_ref = _resolve_li_token(access_token, client_id, client_secret, refresh_token)
+    if not token:
+        return {"success": False, "error": "LinkedIn access token unavailable. Re-authorize via OAuth."}
+    if not author_urn:
+        return {"success": False, "error": "LinkedIn author URN (person or organization) not configured."}
+
+    text = (commentary or "").strip()
+    if len(text) > 3000:
+        text = text[:2997] + "..."
+    media_title = (title or os.path.splitext(os.path.basename(video_path))[0])[:400]
+    file_size = os.path.getsize(video_path)
+    headers = _li_headers(token)
+
+    try:
+        with httpx.Client(timeout=600) as client:
+            # Step 1: Initialize video upload
+            init_resp = client.post(
+                f"{LINKEDIN_API_BASE}/rest/videos?action=initializeUpload",
+                headers=headers,
+                json={
+                    "initializeUploadRequest": {
+                        "owner": author_urn,
+                        "fileSizeBytes": file_size,
+                        "uploadCaptions": False,
+                        "uploadThumbnail": False,
+                    }
+                },
+            )
+            init_data = _safe_json(init_resp)
+            val = init_data.get("value") or {}
+            video_urn = val.get("video")
+            upload_instructions = val.get("uploadInstructions") or []
+            upload_token = val.get("uploadToken", "")
+            if init_resp.status_code >= 400 or not video_urn or not upload_instructions:
+                return {"success": False, "error": f"LinkedIn initializeUpload failed: {json.dumps(init_data)}"}
+
+            # Step 2: Upload each byte range chunk and collect ETags
+            uploaded_part_ids = []
+            with open(video_path, "rb") as vf:
+                for inst in upload_instructions:
+                    first_byte = int(inst["firstByte"])
+                    last_byte = int(inst["lastByte"])
+                    chunk_url = inst["uploadUrl"]
+                    vf.seek(first_byte)
+                    chunk = vf.read(last_byte - first_byte + 1)
+                    put_resp = client.put(
+                        chunk_url,
+                        content=chunk,
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    if put_resp.status_code >= 400:
+                        return {
+                            "success": False,
+                            "error": f"LinkedIn chunk upload failed at byte {first_byte}: HTTP {put_resp.status_code}",
+                        }
+                    etag = put_resp.headers.get("etag") or put_resp.headers.get("ETag") or ""
+                    uploaded_part_ids.append(etag.strip('"'))
+
+            # Step 3: Finalize video upload
+            fin_resp = client.post(
+                f"{LINKEDIN_API_BASE}/rest/videos?action=finalizeUpload",
+                headers=headers,
+                json={
+                    "finalizeUploadRequest": {
+                        "video": video_urn,
+                        "uploadToken": upload_token,
+                        "uploadedPartIds": uploaded_part_ids,
+                    }
+                },
+            )
+            if fin_resp.status_code >= 400:
+                return {"success": False, "error": f"LinkedIn finalizeUpload failed: {fin_resp.text[:300]}"}
+
+            # Step 4: Poll video status until AVAILABLE
+            encoded_video = quote(video_urn, safe="")
+            for _attempt in range(30):
+                st_resp = client.get(f"{LINKEDIN_API_BASE}/rest/videos/{encoded_video}", headers=headers)
+                if st_resp.status_code == 200:
+                    st_data = _safe_json(st_resp)
+                    status = st_data.get("status", "")
+                    if status == "AVAILABLE":
+                        break
+                    if status == "PROCESSING_FAILED":
+                        return {"success": False, "error": f"LinkedIn video processing failed: {json.dumps(st_data)}"}
+                time.sleep(5)
+
+            # Step 5: Create LinkedIn post referencing video URN
+            post_resp = client.post(
+                f"{LINKEDIN_API_BASE}/rest/posts",
+                headers=headers,
+                json={
+                    "author": author_urn,
+                    "commentary": text,
+                    "visibility": visibility or "PUBLIC",
+                    "distribution": {
+                        "feedDistribution": "MAIN_FEED",
+                        "targetEntities": [],
+                        "thirdPartyDistributionChannels": [],
+                    },
+                    "content": {
+                        "media": {
+                            "id": video_urn,
+                            "title": media_title,
+                        }
+                    },
+                    "lifecycleState": "PUBLISHED",
+                },
+            )
+            if post_resp.status_code >= 400:
+                return {"success": False, "error": f"LinkedIn post creation failed: {post_resp.text[:300]}"}
+
+            post_urn = post_resp.headers.get("x-restli-id") or _safe_json(post_resp).get("id") or ""
+            url = f"https://www.linkedin.com/feed/update/{post_urn}/" if post_urn else ""
+
+            res = {
+                "success": True,
+                "video_urn": video_urn,
+                "post_urn": post_urn,
+                "url": url,
+            }
+            if new_acc:
+                res["new_access_token"] = new_acc
+            if new_ref:
+                res["new_refresh_token"] = new_ref
+            return res
+    except Exception as e:
+        logger.error(f"LinkedIn publish error: {e}")
+        return {"success": False, "error": str(e)}
+
+
+# ── X (Twitter) Publishing (API v2 Chunked Media Upload + Tweets) ───
+
+def _refresh_x_access_token(client_id: str, client_secret: str | None,
+                            refresh_token: str) -> tuple[str | None, str | None]:
+    """Refresh X OAuth 2.0 PKCE access token. Handles refresh token rotation."""
+    if not (client_id and refresh_token):
+        return None, None
+    try:
+        auth = (client_id, client_secret) if client_secret else None
+        payload = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        }
+        with httpx.Client(timeout=30) as client:
+            resp = client.post(f"{X_API_BASE}/oauth2/token", data=payload, auth=auth)
+        data = _safe_json(resp)
+        access_token = data.get("access_token")
+        if not access_token:
+            logger.error(f"X token refresh failed: {json.dumps(data)}")
+            return None, None
+        return access_token, data.get("refresh_token") or refresh_token
+    except Exception as e:
+        logger.error(f"X token refresh error: {e}")
+        return None, None
+
+
+def _resolve_x_token(access_token: str | None, client_id: str | None = None,
+                     client_secret: str | None = None,
+                     refresh_token: str | None = None) -> tuple[str | None, str | None, str | None]:
+    if client_id and refresh_token:
+        new_acc, new_ref = _refresh_x_access_token(client_id, client_secret, refresh_token)
+        if new_acc:
+            return new_acc, new_acc, new_ref
+    return access_token, None, None
+
+
+def fetch_x_account_info(access_token: str | None, client_id: str | None = None,
+                         client_secret: str | None = None, refresh_token: str | None = None) -> dict:
+    """Fetch authenticated X user profile & public metrics via API v2."""
+    token, new_acc, new_ref = _resolve_x_token(access_token, client_id, client_secret, refresh_token)
+    if not token:
+        return {"error": "X access token unavailable. Re-authorize via OAuth."}
+    try:
+        with httpx.Client(timeout=30) as client:
+            resp = client.get(
+                f"{X_API_BASE}/users/me",
+                params={"user.fields": "profile_image_url,public_metrics,username,name"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        data = _safe_json(resp)
+        user = data.get("data") or {}
+        if resp.status_code >= 400 or not user.get("id"):
+            return {"error": f"X user fetch failed: {json.dumps(data)}"}
+        metrics = user.get("public_metrics") or {}
+        result = {
+            "x_user_id": user["id"],
+            "x_username": user.get("username", ""),
+            "x_display_name": user.get("name", ""),
+            "x_profile_pic": user.get("profile_image_url", ""),
+            "x_followers": int(metrics.get("followers_count", 0) or 0),
+            "x_tweet_count": int(metrics.get("tweet_count", 0) or 0),
+        }
+        if new_acc:
+            result["x_access_token"] = new_acc
+        if new_ref:
+            result["x_refresh_token"] = new_ref
+        return result
+    except Exception as e:
+        logger.error(f"Error fetching X account info: {e}")
+        return {"error": str(e)}
+
+
+def publish_to_x(access_token: str | None, video_path: str, text: str,
+                 username: str = "", long_posts: bool = False,
+                 client_id: str | None = None, client_secret: str | None = None,
+                 refresh_token: str | None = None) -> dict:
+    """Upload a video via X API v2 chunked media upload and publish a post."""
+    token, new_acc, new_ref = _resolve_x_token(access_token, client_id, client_secret, refresh_token)
+    if not token:
+        return {"success": False, "error": "X access token unavailable. Re-authorize via OAuth."}
+
+    max_chars = 25000 if long_posts else 280
+    tweet_text = (text or "").strip()
+    if len(tweet_text) > max_chars:
+        tweet_text = tweet_text[: max_chars - 3].rstrip() + "..."
+
+    file_size = os.path.getsize(video_path)
+    auth_header = {"Authorization": f"Bearer {token}"}
+
+    try:
+        with httpx.Client(timeout=600) as client:
+            # Step 1: Initialize upload session
+            init_resp = client.post(
+                f"{X_API_BASE}/media/upload/initialize",
+                headers={**auth_header, "Content-Type": "application/json"},
+                json={
+                    "media_type": "video/mp4",
+                    "total_bytes": file_size,
+                    "media_category": "tweet_video",
+                },
+            )
+            init_data = _safe_json(init_resp)
+            media_id = (init_data.get("data") or {}).get("id") or init_data.get("media_id_string")
+            if init_resp.status_code >= 400 or not media_id:
+                return {"success": False, "error": f"X media initialize failed: {json.dumps(init_data)}"}
+
+            # Step 2: Append chunks (< 5 MB each)
+            with open(video_path, "rb") as vf:
+                segment_index = 0
+                while True:
+                    chunk = vf.read(X_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    app_resp = client.post(
+                        f"{X_API_BASE}/media/upload/{media_id}/append",
+                        headers=auth_header,
+                        data={"segment_index": str(segment_index)},
+                        files={"media": ("chunk.mp4", chunk, "application/octet-stream")},
+                    )
+                    if app_resp.status_code >= 400:
+                        return {
+                            "success": False,
+                            "error": f"X media append segment {segment_index} failed: HTTP {app_resp.status_code} {app_resp.text[:200]}",
+                        }
+                    segment_index += 1
+
+            # Step 3: Finalize upload
+            fin_resp = client.post(
+                f"{X_API_BASE}/media/upload/{media_id}/finalize",
+                headers=auth_header,
+            )
+            fin_data = _safe_json(fin_resp)
+            if fin_resp.status_code >= 400:
+                return {"success": False, "error": f"X media finalize failed: {json.dumps(fin_data)}"}
+
+            # Step 4: Poll STATUS while video is processing
+            proc = (fin_data.get("data") or {}).get("processing_info") or fin_data.get("processing_info")
+            attempts = 0
+            while proc and proc.get("state") in ("pending", "in_progress") and attempts < 60:
+                wait_secs = max(1, min(int(proc.get("check_after_secs", 5)), 30))
+                time.sleep(wait_secs)
+                st_resp = client.get(
+                    f"{X_API_BASE}/media/upload",
+                    headers=auth_header,
+                    params={"command": "STATUS", "media_id": media_id},
+                )
+                st_data = _safe_json(st_resp)
+                proc = (st_data.get("data") or {}).get("processing_info") or st_data.get("processing_info")
+                attempts += 1
+
+            if proc and proc.get("state") == "failed":
+                err = proc.get("error") or {}
+                return {"success": False, "error": f"X media processing failed: {err.get('message') or json.dumps(proc)}"}
+            if proc and proc.get("state") in ("pending", "in_progress"):
+                return {"success": False, "error": "X media processing timeout"}
+
+            # Step 5: Publish post attaching media_id
+            tweet_payload = {"text": tweet_text, "media": {"media_ids": [str(media_id)]}}
+            tw_resp = client.post(
+                f"{X_API_BASE}/tweets",
+                headers={**auth_header, "Content-Type": "application/json"},
+                json=tweet_payload,
+            )
+            tw_data = _safe_json(tw_resp)
+            tweet_id = (tw_data.get("data") or {}).get("id")
+            if tw_resp.status_code >= 400 or not tweet_id:
+                return {"success": False, "error": f"X tweet creation failed: {json.dumps(tw_data)}"}
+
+            url = (
+                f"https://x.com/{username}/status/{tweet_id}"
+                if username
+                else f"https://x.com/i/web/status/{tweet_id}"
+            )
+            res = {
+                "success": True,
+                "media_id": str(media_id),
+                "tweet_id": str(tweet_id),
+                "url": url,
+            }
+            if new_acc:
+                res["new_access_token"] = new_acc
+            if new_ref:
+                res["new_refresh_token"] = new_ref
+            return res
+    except Exception as e:
+        logger.error(f"X publish error: {e}")
+        return {"success": False, "error": str(e)}
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────
 
 def _resolve_companion_srt(video: dict, video_path: str) -> str | None:
@@ -997,6 +1640,77 @@ def publish_video(account: dict, video: dict, video_path: str) -> dict:
                 account["yt_refresh_token"], yt_video_id, yt_comment,
             )
             results["youtube_comment"] = comment_res
+
+    elif account["type"] == "tiktok":
+        if video.get("tt_video_id") or video.get("tt_publish_id"):
+            logger.info(f"Video {video.get('id')}: already published on TikTok, skipping")
+            results["tiktok"] = {
+                "success": True,
+                "publish_id": video.get("tt_publish_id"),
+                "video_id": video.get("tt_video_id"),
+                "url": video.get("tt_url", ""),
+                "skipped_already_published": True,
+            }
+        else:
+            results["tiktok"] = publish_to_tiktok(
+                access_token=account.get("tt_access_token"),
+                video_path=video_path,
+                title=caption,
+                privacy_level=video.get("tt_privacy_level") or account.get("tt_privacy_level") or "PUBLIC_TO_EVERYONE",
+                disable_duet=bool(account.get("tt_disable_duet")),
+                disable_stitch=bool(account.get("tt_disable_stitch")),
+                disable_comment=bool(account.get("tt_disable_comment")),
+                client_key=account.get("tt_client_key"),
+                client_secret=account.get("tt_client_secret"),
+                refresh_token=account.get("tt_refresh_token"),
+                username=account.get("tt_username") or "",
+            )
+
+    elif account["type"] == "linkedin":
+        if video.get("li_post_urn"):
+            logger.info(f"Video {video.get('id')}: already published on LinkedIn, skipping")
+            results["linkedin"] = {
+                "success": True,
+                "video_urn": video.get("li_video_urn"),
+                "post_urn": video.get("li_post_urn"),
+                "url": video.get("li_url", ""),
+                "skipped_already_published": True,
+            }
+        else:
+            author_urn = account.get("li_organization_urn") or account.get("li_person_urn") or ""
+            results["linkedin"] = publish_to_linkedin(
+                access_token=account.get("li_access_token"),
+                author_urn=author_urn,
+                video_path=video_path,
+                commentary=caption,
+                title=video.get("title") or "",
+                visibility=account.get("li_visibility") or "PUBLIC",
+                client_id=account.get("li_client_id"),
+                client_secret=account.get("li_client_secret"),
+                refresh_token=account.get("li_refresh_token"),
+            )
+
+    elif account["type"] == "x":
+        if video.get("x_tweet_id"):
+            logger.info(f"Video {video.get('id')}: already published on X, skipping")
+            results["x"] = {
+                "success": True,
+                "media_id": video.get("x_media_id"),
+                "tweet_id": video.get("x_tweet_id"),
+                "url": video.get("x_url", ""),
+                "skipped_already_published": True,
+            }
+        else:
+            results["x"] = publish_to_x(
+                access_token=account.get("x_access_token"),
+                video_path=video_path,
+                text=caption,
+                username=account.get("x_username") or "",
+                long_posts=bool(account.get("x_long_posts")),
+                client_id=account.get("x_client_id"),
+                client_secret=account.get("x_client_secret"),
+                refresh_token=account.get("x_refresh_token"),
+            )
 
     return results
 
@@ -1242,3 +1956,149 @@ def send_fb_reply(access_token: str, page_id: str, comment_id: str, text: str) -
             err = data["error"]
             return {"success": False, "error": err.get("message", str(err)) if isinstance(err, dict) else str(err)}
         return {"success": True, "reply_id": data.get("id")}
+
+
+def fetch_li_comments(access_token: str | None, author_urn: str,
+                      client_id: str | None = None, client_secret: str | None = None,
+                      refresh_token: str | None = None) -> list[dict]:
+    """Fetch comments on recent LinkedIn posts for a member or organization URN."""
+    token, _, _ = _resolve_li_token(access_token, client_id, client_secret, refresh_token)
+    if not token or not author_urn:
+        return []
+    comments = []
+    headers = _li_headers(token)
+    with httpx.Client(timeout=60) as client:
+        posts_resp = client.get(
+            f"{LINKEDIN_API_BASE}/rest/posts",
+            params={"author": author_urn, "q": "author", "count": 20},
+            headers=headers,
+        )
+        posts_data = _safe_json(posts_resp)
+        for post in posts_data.get("elements", []):
+            post_urn = post.get("id", "")
+            if not post_urn:
+                continue
+            post_text = post.get("commentary", "")
+            c_resp = client.get(
+                f"{LINKEDIN_API_BASE}/rest/socialActions/{quote(post_urn, safe='')}/comments",
+                params={"count": 50},
+                headers=headers,
+            )
+            c_data = _safe_json(c_resp)
+            for c in c_data.get("elements", []):
+                cid = c.get("$URN") or c.get("commentUrn") or c.get("id") or ""
+                if not cid:
+                    continue
+                actor = c.get("actor", "")
+                created_ms = (c.get("created") or {}).get("time")
+                created_iso = (
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created_ms / 1000))
+                    if created_ms else ""
+                )
+                comments.append({
+                    "platform": "linkedin",
+                    "platform_comment_id": str(cid),
+                    "platform_video_id": post_urn,
+                    "platform_parent_id": post_urn,
+                    "video_title": post_text[:100],
+                    "video_description": post_text,
+                    "video_url": f"https://www.linkedin.com/feed/update/{post_urn}/",
+                    "commenter_name": actor,
+                    "commenter_profile_url": "",
+                    "comment_text": (c.get("message") or {}).get("text", ""),
+                    "comment_date": created_iso,
+                    "like_count": (c.get("likesSummary") or {}).get("totalLikes", 0),
+                    "has_owner_reply": actor == author_urn,
+                })
+    logger.info(f"Fetched {len(comments)} LinkedIn comments")
+    return comments
+
+
+def send_li_reply(access_token: str | None, author_urn: str, post_urn: str, text: str,
+                  client_id: str | None = None, client_secret: str | None = None,
+                  refresh_token: str | None = None) -> dict:
+    """Post a comment/reply on a LinkedIn post."""
+    token, _, _ = _resolve_li_token(access_token, client_id, client_secret, refresh_token)
+    if not token or not author_urn:
+        return {"success": False, "error": "LinkedIn token or author URN missing"}
+    with httpx.Client(timeout=30) as client:
+        resp = client.post(
+            f"{LINKEDIN_API_BASE}/rest/socialActions/{quote(post_urn, safe='')}/comments",
+            headers=_li_headers(token),
+            json={"actor": author_urn, "message": {"text": text}},
+        )
+        data = _safe_json(resp)
+        if resp.status_code >= 400:
+            return {"success": False, "error": data.get("message") or json.dumps(data)}
+        reply_id = resp.headers.get("x-restli-id") or data.get("id") or data.get("$URN")
+        return {"success": True, "reply_id": reply_id}
+
+
+def fetch_x_comments(access_token: str | None, x_user_id: str, username: str = "",
+                     client_id: str | None = None, client_secret: str | None = None,
+                     refresh_token: str | None = None) -> list[dict]:
+    """Fetch recent mentions/replies for an X user via API v2."""
+    token, _, _ = _resolve_x_token(access_token, client_id, client_secret, refresh_token)
+    if not token or not x_user_id:
+        return []
+    comments = []
+    with httpx.Client(timeout=60) as client:
+        resp = client.get(
+            f"{X_API_BASE}/users/{x_user_id}/mentions",
+            params={
+                "max_results": 50,
+                "tweet.fields": "created_at,author_id,conversation_id,public_metrics",
+                "expansions": "author_id",
+                "user.fields": "username,name",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = _safe_json(resp)
+        if resp.status_code >= 400:
+            logger.error(f"X mentions fetch error: {json.dumps(data)}")
+            return []
+        users_map = {
+            u["id"]: u for u in ((data.get("includes") or {}).get("users") or [])
+        }
+        for tw in data.get("data", []):
+            author = users_map.get(tw.get("author_id"), {})
+            author_handle = author.get("username", "")
+            conv_id = tw.get("conversation_id") or tw["id"]
+            metrics = tw.get("public_metrics") or {}
+            comments.append({
+                "platform": "x",
+                "platform_comment_id": tw["id"],
+                "platform_video_id": conv_id,
+                "platform_parent_id": conv_id,
+                "video_title": f"Post #{conv_id}",
+                "video_description": "",
+                "video_url": f"https://x.com/{username or 'i/web'}/status/{conv_id}",
+                "commenter_name": author.get("name") or (f"@{author_handle}" if author_handle else ""),
+                "commenter_profile_url": f"https://x.com/{author_handle}" if author_handle else "",
+                "comment_text": tw.get("text", ""),
+                "comment_date": tw.get("created_at", ""),
+                "like_count": int(metrics.get("like_count", 0) or 0),
+                "has_owner_reply": False,
+            })
+    logger.info(f"Fetched {len(comments)} X mentions/replies")
+    return comments
+
+
+def send_x_reply(access_token: str | None, parent_tweet_id: str, text: str,
+                 client_id: str | None = None, client_secret: str | None = None,
+                 refresh_token: str | None = None) -> dict:
+    """Reply to an X post/mention via API v2."""
+    token, _, _ = _resolve_x_token(access_token, client_id, client_secret, refresh_token)
+    if not token:
+        return {"success": False, "error": "X access token unavailable"}
+    with httpx.Client(timeout=30) as client:
+        resp = client.post(
+            f"{X_API_BASE}/tweets",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json={"text": text, "reply": {"in_reply_to_tweet_id": str(parent_tweet_id)}},
+        )
+        data = _safe_json(resp)
+        reply_id = (data.get("data") or {}).get("id")
+        if resp.status_code >= 400 or not reply_id:
+            return {"success": False, "error": data.get("detail") or json.dumps(data)}
+        return {"success": True, "reply_id": str(reply_id)}
